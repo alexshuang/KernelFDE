@@ -1,7 +1,8 @@
 # KernelFDE
 
 > An AI forward-deployed engineer for GPU kernels.
-> 让 AI 担任"前线部署工程师":提取算子、构建独立运行环境,并依据真机 profiling 数据多轮迭代,持续优化 kernel。
+> 
+> 让 AI 担任"前线部署工程师":提取算子、构建独立运行环境,并依据真实 profiling 数据多轮迭代,持续优化 kernel。
 
 ## 为什么需要它
 
