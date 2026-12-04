@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local KernelFDE workspaces and device data
+/output/
+/profiling_dir/
