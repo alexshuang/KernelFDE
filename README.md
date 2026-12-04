@@ -32,3 +32,22 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 2. **交付包自包含**:每一轮的包不依赖原仓库和 AI 环境即可运行。
 3. **正确性先行**:未通过数值校验的结果不参与性能比较。
 4. **每轮可追溯、可回放**:改动、数据、结论都有记录。
+
+## 在 Codex 中使用
+
+在项目根目录打开 Codex，明确引用表中的 `SKILL.md`，并提供算子入口或 profiling 目录。仓库的技能源文件统一放在 `skills/`。支持项目技能自动发现且有写入权限的环境，可以把技能目录按原结构放入 `.agents/skills/`。
+
+| 技能 | 输入与交付 |
+|---|---|
+| [提取算子](skills/standalone-triton-op/SKILL.md) | 从源码提取独立算子，生成 benchmark、autotune 和回放脚本。有原始 PT 时生成可在 HCU 上运行的 profiling 目录。 |
+| [优化算子](skills/kernel-optimize/SKILL.md) | GPU kernel 优化入口。按设备与工具链选择分析资料，提出候选，维护逐轮日志和复测。 |
+| [HCU Triton 优化技能](skills/hcu-triton-optimization/SKILL.md) | 提供 HCU Triton 的 codegen 与性能诊断方法，在 [参考索引](skills/hcu-triton-optimization/references/index.md) 积累具体算子与算子族的经验。 |
+
+优化 kernel 时，只需引用 `@skills/kernel-optimize/SKILL.md` 并给出源码或 profiling 目录。识别为 HCU Triton 后，入口会指示 Codex 读取 HCU Triton 优化技能和匹配的参考。已将技能部署到 Codex 可发现的位置时，可以直接使用 `$kernel-optimize`。
+
+1. 提取算子。提供源文件、入口符号和可用的 PT dump。已有独立算子包时，可从现有包生成 profiling 目录。
+2. 在 HCU 上用 `python prof_<stem>.py -p <hash>` 生成并运行单 PT 环境。目录包含算子代码、`inputs/`、脚本和 `profile-manifest.json`。用户在 XCompute 中将这轮报告导出为 `output/summary.csv`、`output/details.csv` 和 `output/thread_trace.csv`。
+3. 把独立目录连同 `output/profile-run.json`、CSV、`.amdgcn`、`.ttgir`、`.llir` 以及数值校验与 benchmark 结果带回。Codex 为算子维护专用 skill，将性能、依据和建议写入 `优化日志.md`。每条可实施建议单独交付带 `changes.patch` 的目录和 ZIP。
+4. 解压候选包，在其根目录执行 `bash prof.sh` 和交付时给出的校验命令。回传后按建议编号关联合适的上一轮结果。XCompute 的 kernel 耗时与独立 benchmark 各自对比。
+
+HCU Triton 的 profiling 环境需要 Python、HCU Triton、PyTorch、tritonx、Bash、xprof 和 `opt_config_cli`。已有目录可以按 [profiling 交接清单](skills/standalone-triton-op/references/profile-workspace.md) 补建文件清单并重跑。日志格式、候选打包命令和回传示例见 [算子优化工作流](skills/kernel-optimize/references/workflow.md)。
