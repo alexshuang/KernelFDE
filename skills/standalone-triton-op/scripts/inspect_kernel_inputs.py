@@ -108,7 +108,7 @@ def parse_type(type_str):
     return result
 
 
-def read_pt(path):
+def read_pt(path, *, metadata_only=False):
     """Return normalized arguments and raw bytes for actual saved tensors."""
     with zipfile.ZipFile(path) as archive:
         pickles = [name for name in archive.namelist() if name.endswith("/data.pkl")]
@@ -130,19 +130,23 @@ def read_pt(path):
                 spec["seed"] = value["seed"]
                 return spec
             if isinstance(value, TensorSpec):
-                data = archive.read(prefix + "data/" + value.storage.key)
                 shape = list(value.shape)
+                size = math.prod(shape) * value.storage.itemsize
+                spec = {
+                    "kind": "tensor", "shape": shape, "dtype": value.storage.dtype,
+                    "stride": list(value.stride), "bytes": size, "saved": True,
+                }
+                if metadata_only:
+                    return spec
+                data = archive.read(prefix + "data/" + value.storage.key)
                 if list(value.stride) != contiguous_stride(shape):
                     raise ValueError(f"Saved tensor {key} has unsupported noncontiguous storage")
                 start = value.offset * value.storage.itemsize
-                data = data[start:start + math.prod(shape) * value.storage.itemsize]
-                if len(data) != math.prod(shape) * value.storage.itemsize:
+                data = data[start:start + size]
+                if len(data) != size:
                     raise ValueError(f"Truncated storage for {key}")
                 raw[key] = data
-                return {
-                    "kind": "tensor", "shape": shape, "dtype": value.storage.dtype,
-                    "stride": list(value.stride), "bytes": len(data), "saved": True,
-                }
+                return spec
             if isinstance(value, str) and re.fullmatch(r"\d+(?:x\d+)*x[a-z0-9_]+=.+", value):
                 return parse_type(value)
             if isinstance(value, dict):
