@@ -10,6 +10,8 @@
 
 在 `operators/<算子标识>-optimization/SKILL.md` 建立条目后，在本节添加算子入口、常见 kernel 符号和技能链接。
 
+- [`decode_attention_fwd`](operators/decode-attention-fwd-optimization/SKILL.md) · `_fwd_grouped_kernel_stage1`、`_fwd_kernel_stage2`、FP8 HND paged KV、grid 局部性、V 页内连续性。
+
 ## 算子族技能
 
 | 算子族 | 适用范围与检索词 | 技能 |

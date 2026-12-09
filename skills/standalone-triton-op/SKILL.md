@@ -33,11 +33,11 @@ description: 从现有项目提取指定 Triton 算子，交付独立推理、�
 
 提供 PT 时复制全部匹配的原始 dump，在 `requirements.txt` 中加入 `absl-py` 和兼容的 tritonx 源码依赖。replay 从 tune 导入同签名算子，默认回放并测速全部 PT，支持 `-p` 或 `--selected-cases`、只回放的 `-nb` 及只列出的 `--list`。代表输入通过 `input_shapes.json` 的 `selected_cases[].source` 绑定原始 PT。详细接口见 [采集输入与回放](references/recorded-inputs.md)。
 
-单 PT profiling 使用 `prof_<stem>.py -p <hash> [-o <父目录>]`，默认在 `./profiling_dir/` 发布 `<op>-<完整hash>/` 和同名 ZIP。构建器复制唯一匹配的原始 PT、完整运行依赖和 profiling 模板，启动采样前写入 `profile-manifest.json`。每轮先检查秒级归档名，再清空并重建 `output/`。预跑和 xprof 共用同一个 `/tmp` cache，预跑写出的配置决定本轮 kernel 列表。收集 winner 的 IR 和 `.perf` 到 `output/`，成功后生成 `output_<YYYYMMDDHHMMSS>.tar.gz`。工作目录可直接执行 `bash prof.sh` 迭代。遵循 [单 PT profiling](references/profiling.md) 和 [KernelFDE 交接清单](references/profile-workspace.md) 生成脚本。
+单 PT profiling 使用 `prof_<stem>.py -p <hash> [-o <父目录>]`。用 `scripts/render_profiling.py render` 从 `assets/profiling/` 生成共享的 `prof.py` 与 `prof.sh`，把模板随提取包交付。首次采样前登记清单和 Git，预跑从 tune 入口调优并测速。完整采样由 xprof 采集，xcu 将 XCD metrics 和派发耗时导出到本方案 `output/`，同级保留 Triton 编译产物。已有目录用 `render_profiling.py prepare` 在新位置生成基线。共享逻辑的改动提交在技能的程序和模板中，`output/` 由生成流程发布。 [单 PT profiling](references/profiling.md) · [KernelFDE 交接清单](references/profile-workspace.md)
 
 ## 5. 验收与归档
 
 - 用 `scripts/verify_extraction.py` 和推理源码 diff 核对 kernel、入口签名和调用路径。检查离线配置命中与旧默认值回退。
 - 运行两个 `--list-cases` 对比 CASES，核对本地报告和 CLI。用 bench 副本验证补丁能重建 tune，检查导入 tune 后推理仍绑定原来的 JIT kernel。
 - 有 PT 时检查原始文件名、hash、回放与测速选项。验证单 PT 的实际 kernel 筛选、归档内容、复跑清理和失败清理。有目标设备时执行正确性、CUDA Graph benchmark 和 xprof 验收。将替身验证和真实设备结果分别记录。
-- 在 README 记录运行与导出命令。没有实测 best config 时保留默认配置回退。核对交付 ZIP 中的源码、两份 diff、依赖，以及适用的 PT 和 profiling 模板，校验归档完整性。
+- 在 README 记录运行与导出命令。独立推理保留原默认配置回退。核对交付中的源码、两份 diff、依赖，以及适用的 PT 和 profiling 模板。交付独立提取 ZIP 时校验归档完整性。

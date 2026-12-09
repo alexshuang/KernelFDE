@@ -3,38 +3,49 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from contextlib import contextmanager
 import csv
 import hashlib
 import json
 import math
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import sys
 import tempfile
+from urllib.parse import quote
 
 
 WORKSPACE_TOOLS = Path(__file__).resolve().parents[2] / "standalone-triton-op" / "scripts"
 sys.path.insert(0, str(WORKSPACE_TOOLS))
-from profile_workspace import load_verified
+from profile_workspace import SAME_ROUND, load_verified
 
 
 TITLE = "# 优化日志\n"
-HEADING = re.compile(r"^## ([0-9a-f]{12}/[0-9]{4,})[ \t]*$", re.MULTILINE)
+EVENT_START = re.compile(
+    r"^(?:## (?P<heading>[0-9a-f]{12}/[0-9]{4,})(?: (?P<label>(?:性能)?(?:分析|优化)))?[ \t]*"
+    r"|<!-- kernelfde-event (?P<comment>[0-9a-f]{12}/[0-9]{4,}))$",
+    re.MULTILINE,
+)
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 CSV_FILES = ("summary.csv", "details.csv", "thread_trace.csv")
+GUI_SUMMARY = "output/summary.csv"
+DISPATCH_SUMMARY = re.compile(r"output/dispatch_summary(?:_trace[0-9]+_result[0-9]+)?\.csv")
 IR_SUFFIXES = (".amdgcn", ".ttgir", ".llir")
 TIME_TO_NS = {"ns": 1, "us": 1_000, "µs": 1_000, "μs": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
 TIME_SUFFIX = re.compile(r"(?:^|[\s(\[])(ns|us|µs|μs|ms|s)[)\]]?$")
 NUMBER_CELL = re.compile(r"([+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*([^\d.,\s].*)?")
+KERNEL_COLUMNS = ("function name", "kernel name", "kernel")
+DURATION_COLUMN = re.compile(r"(?:kernel )?(?:duration|latency)(?:$|[\s(\[])")
 METRIC_KEYS = ("source", "kernel", "launch", "protocol", "case", "name")
 PROVENANCE_KEYS = (
     "operator", "entry", "build_sha256", "build_id", "code_sha256", "pt_sha256",
     "proposal_id", "comparison_run_id",
 )
+CASE_KEYS = ("input_shape_sha256", "case_sha256")
 
 
 def canonical_json(value: object) -> bytes:
@@ -92,34 +103,85 @@ def _artifact(root: Path, relative: str) -> Path:
     return current
 
 
-def _description(text: object) -> str:
-    value = _required_text(text, "text").replace("\r\n", "\n").replace("\r", "\n")
-    if HEADING.search(value):
+def _description(text: object, label: str = "text") -> str:
+    value = _required_text(text, label).replace("\r\n", "\n").replace("\r", "\n")
+    if EVENT_START.search(value):
         raise ValueError("Journal event headings are reserved for generated event IDs")
     return value
 
 
-def _read_journal(path: Path) -> tuple[str, list[dict]]:
+def _event_digest(event: dict) -> str:
+    if "case_sha256" in event:
+        return _require_digest(event["case_sha256"], "case_sha256")
+    return _require_digest(event.get("build_sha256"), "build_sha256")
+
+
+def _sidecar(path: Path) -> Path:
+    return path.with_suffix(".events.json")
+
+
+def _validate_event(events: list[dict], event: dict) -> None:
+    if event.get("type") not in ("analysis", "return", "suggestion", "change"):
+        raise ValueError(f"Invalid journal event type: {event.get('type')}")
+    if event.get("id") != f"{_event_digest(event)[:12]}/{len(events) + 1:04d}":
+        raise ValueError(f"Invalid journal event ID: {event.get('id')}")
+    _check_identity(events, event)
+
+
+def _read_legacy(path: Path) -> tuple[list[dict], dict[str, str]]:
     if not path.exists():
-        return TITLE, []
-    text = path.read_text(encoding="utf-8")
-    headings = list(HEADING.finditer(text))
-    if text[:headings[0].start() if headings else len(text)].strip() != TITLE.strip():
+        return [], {}
+    text = path.read_text(encoding="utf-8-sig")
+    markers = list(EVENT_START.finditer(text))
+    if text[:markers[0].start() if markers else len(text)].strip() != TITLE.strip():
         raise ValueError(f"Unexpected journal header: {path}")
     events = []
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-        section = text[heading.end():end].rstrip("\n")
-        _, separator, encoded = section.rpartition("\n\n```json\n")
-        if not separator or not encoded.endswith("\n```"):
-            raise ValueError(f"Missing journal data block: {heading[1]}")
-        event = _object(json.loads(encoded[:-4]), heading[1])
-        digest = _require_digest(event.get("build_sha256"), "build_sha256")
-        if heading[1] != event.get("id") or heading[1] != f"{digest[:12]}/{index + 1:04d}":
-            raise ValueError(f"Invalid journal event ID: {heading[1]}")
-        _check_identity(events, event)
+    legacy_sections = {}
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+        section = text[marker.end():end].rstrip("\n")
+        event_id = marker["heading"] or marker["comment"]
+        if marker["comment"]:
+            encoded, separator, suffix = section.rpartition("\n-->")
+            if not separator or suffix:
+                raise ValueError(f"Missing journal comment terminator: {event_id}")
+        else:
+            body, separator, encoded = section.rpartition("\n\n```json\n")
+            if not separator or not encoded.endswith("\n```"):
+                raise ValueError(f"Missing journal data block: {event_id}")
+            encoded = encoded[:-4]
+        event = _object(json.loads(encoded), event_id)
+        if event_id != event.get("id"):
+            raise ValueError(f"Invalid journal event ID: {event_id}")
+        if marker["comment"] and event.get("type") != "suggestion":
+            raise ValueError(f"Incorrect journal comment type: {event_id}")
+        if marker["label"] is not None and marker["label"].removeprefix("性能") != _event_label(event):
+            raise ValueError(f"Incorrect journal event label: {event_id}")
+        _validate_event(events, event)
+        if marker["heading"] and event["type"] != "suggestion" and body.strip("\n") != _event_body(event):
+            legacy_sections[event_id] = body.strip("\n")
         events.append(event)
-    return text, events
+    return events, legacy_sections
+
+
+def _read_journal(path: Path) -> tuple[list[dict], dict[str, str]]:
+    sidecar = _sidecar(path)
+    if not sidecar.exists():
+        return _read_legacy(path)
+    journal = _read_object(sidecar)
+    entries = journal.get("events")
+    if type(journal.get("schema_version")) is not int or journal["schema_version"] != 1 or not isinstance(entries, list):
+        raise ValueError(f"Invalid optimization journal data: {sidecar}")
+    events = []
+    for entry in entries:
+        event = _object(entry, "journal event")
+        _validate_event(events, event)
+        events.append(event)
+    legacy_sections = _object(journal.get("legacy_sections", {}), "legacy journal sections")
+    visible_ids = {event["id"] for event in events if event["type"] != "suggestion"}
+    if any(event_id not in visible_ids or not isinstance(body, str) for event_id, body in legacy_sections.items()):
+        raise ValueError(f"Invalid legacy journal section: {sidecar}")
+    return events, legacy_sections
 
 
 @contextmanager
@@ -137,21 +199,113 @@ def _journal_lock(log: Path):
         lock.unlink()
 
 
-def _write_event(log: Path, text: str, events: list[dict], event: dict) -> dict:
-    event = dict(event, id=f"{event['build_sha256'][:12]}/{len(events) + 1:04d}")
-    if event["type"] == "suggestion":
-        event["proposal_id"] = event["id"]
-    block = json.dumps(event, ensure_ascii=False, indent=2, allow_nan=False)
-    addition = f"\n## {event['id']}\n\n{event['text']}\n\n```json\n{block}\n```\n"
-    descriptor, name = tempfile.mkstemp(prefix=f".{log.name}.", dir=log.parent)
+def _event_label(event: dict) -> str:
+    return "优化" if event["type"] == "change" else "分析"
+
+
+def _single_line(value: str) -> str:
+    return " ".join(value.splitlines())
+
+
+def _output_line(event: dict) -> str:
+    return f"输出：{_single_line(event['output'])}"
+
+
+def _event_body(event: dict) -> str:
+    if event["type"] == "change":
+        sections = []
+        if "parent" in event:
+            sections.append(f"parent：{event['parent']}")
+        sections.append(f"优化详情：{event['text']}")
+        if "output" in event:
+            sections.append(_output_line(event))
+        return "\n\n".join(sections)
+
+    sections = []
+    durations = []
+    for row in event.get("kernel_durations", ()):
+        dispatch = f"（dispatch {_single_line(row['dispatch'])}）" if row.get("dispatch") else ""
+        durations.append(f"- kernel {_single_line(row['kernel'])}{dispatch} duration {row['duration_us']:.12g} us")
+    if durations:
+        sections.append("\n".join(durations))
+
+    comparison = event.get("comparison", {})
+    if comparison.get("status") == "compared" and comparison.get("event_id"):
+        speedups = []
+        for metric in comparison["metrics"]:
+            before = _elapsed_ns(metric["before"]) / 1000
+            after = _elapsed_ns(metric["after"]) / 1000
+            speedups.append(
+                f"- {_single_line(metric['kernel'])} ({metric['source']}, {_single_line(metric['launch'])}) "
+                f"{metric['speedup']:.4g}× ({before:.12g} → {after:.12g} us, "
+                f"{-metric['decrease_pct']:+.4g}%)"
+            )
+        sections.append(f"speed-up（相比 {comparison['event_id']}）\n\n" + "\n".join(speedups))
+
+    sections.append(f"性能瓶颈分析：{event['text']}")
+    if event.get("suggestions"):
+        sections.append("优化建议\n\n" + "\n".join(f"- {_single_line(item)}" for item in event["suggestions"]))
+    if "summary" in event:
+        sections.append(f"总结：{event['summary']}")
+    return "\n\n".join(sections)
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    encoded = text.encode("utf-8")
+    if path.exists() and path.read_bytes() == encoded:
+        return
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temp = Path(name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text.rstrip("\n") + "\n" + addition)
-        os.replace(temp, log)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(encoded)
+        os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _refresh_legacy_output(event: dict, body: str) -> str:
+    if event["type"] != "change" or "output" not in event:
+        return body
+    line = _output_line(event)
+    rendered, replacements = re.subn(r"^输出[：:].*$", lambda _: line, body, count=1, flags=re.MULTILINE)
+    return rendered if replacements else "\n\n".join(part for part in (body, line) if part)
+
+
+def _write_journal(log: Path, events: list[dict], legacy_sections: dict[str, str]) -> None:
+    sidecar = _sidecar(log)
+    sections = [TITLE.rstrip("\n"), f"[结构化记录]({quote(sidecar.name)})"]
+    legacy_sections = {
+        event["id"]: _refresh_legacy_output(event, legacy_sections[event["id"]])
+        for event in events if event["id"] in legacy_sections
+    }
+    for event in events:
+        if event["type"] != "suggestion":
+            body = legacy_sections[event["id"]] if event["id"] in legacy_sections else _event_body(event)
+            sections.append(f"## {event['id']} {_event_label(event)}\n\n{body}")
+    data = {"schema_version": 1, "events": events}
+    if legacy_sections:
+        data["legacy_sections"] = legacy_sections
+    _atomic_text(sidecar, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+    _atomic_text(log, "\n\n".join(sections) + "\n")
+
+
+def _write_event(log: Path, events: list[dict], legacy_sections: dict[str, str], event: dict) -> dict:
+    event = dict(event, id=f"{_event_digest(event)[:12]}/{len(events) + 1:04d}")
+    if event["type"] == "suggestion":
+        event["proposal_id"] = event["id"]
+    _write_journal(log, [*events, event], legacy_sections)
     return event
+
+
+def migrate(log: Path) -> list[dict]:
+    """Move legacy event blocks to the sidecar or rebuild its Markdown view."""
+    if not log.exists() and not _sidecar(log).exists():
+        raise FileNotFoundError(log)
+    with _journal_lock(log):
+        events, legacy_sections = _read_journal(log)
+        _write_journal(log, events, legacy_sections)
+    return events
 
 
 def _check_identity(events: list[dict], event: dict) -> None:
@@ -161,10 +315,30 @@ def _check_identity(events: list[dict], event: dict) -> None:
         raise ValueError("Operator differs from this journal")
     if any(previous["build_sha256"][:12] == digest[:12] and previous["build_sha256"] != digest for previous in events):
         raise ValueError(f"Short build ID collision: {digest[:12]}")
+    display_digest = _event_digest(event)
+    for previous in events:
+        previous_display_digest = _event_digest(previous)
+        if previous_display_digest[:12] == display_digest[:12] and previous_display_digest != display_digest:
+            raise ValueError(f"Short journal ID collision: {display_digest[:12]}")
 
 
 def _find_run(events: list[dict], run_id: str | None) -> dict | None:
     return next((event for event in events if event["type"] == "return" and event["run_id"] == run_id), None)
+
+
+def _analysis_reference(events: list[dict], run: dict, preferred: str | None = None) -> str:
+    analyses = [event["id"] for event in events if event["type"] == "analysis" and event.get("run_id") == run["run_id"]]
+    if preferred in analyses:
+        return preferred
+    return analyses[-1] if analyses else run["id"]
+
+
+def _adopt_case(event: dict, run: dict) -> None:
+    for key in CASE_KEYS:
+        if key in run:
+            if key in event and event[key] != run[key]:
+                raise ValueError(f"The run does not match this event's {key}")
+            event[key] = run[key]
 
 
 def _proposal(events: list[dict], proposal_id: str | None) -> dict | None:
@@ -176,30 +350,65 @@ def _proposal(events: list[dict], proposal_id: str | None) -> dict | None:
     return proposal
 
 
-def append(log: Path, record: dict) -> dict:
+def append(log: Path, record: dict, summary: Path | None = None) -> dict:
     kind = record.get("type")
     if kind not in ("analysis", "suggestion", "change"):
         raise ValueError("append accepts analysis, suggestion or change records")
-    keys = ("operator", "build_sha256", "proposal_id", "comparison_run_id", "run_id", "evidence")
+    keys = ("operator", "build_sha256", "proposal_id", "comparison_run_id", "run_id", "evidence", "parent", *CASE_KEYS)
     event = {key: record[key] for key in keys if key in record}
     event.update(type=kind, text=_description(record.get("text")))
+    if kind == "analysis":
+        if "summary" in record:
+            event["summary"] = _description(record["summary"], "summary")
+        if "suggestions" in record:
+            if not isinstance(record["suggestions"], list):
+                raise ValueError("suggestions must be a list of proposed changes")
+            event["suggestions"] = [_description(item, "suggestion") for item in record["suggestions"]]
+    if "output" in record:
+        if kind != "change":
+            raise ValueError("An output artifact belongs to a candidate change")
+        event["output"] = _required_text(record["output"], "output")
+        if PureWindowsPath(event["output"]).suffix.lower() == ".zip":
+            raise ValueError("The optimization output must be a candidate directory")
+    if summary is not None:
+        if kind != "analysis" or event.get("run_id") is not None:
+            raise ValueError("An external summary belongs to an analysis without a recorded run")
+        event["kernel_durations"] = _summary_durations(summary)
+        event["summary_sha256"] = _sha256(summary)
     with _journal_lock(log):
-        text, events = _read_journal(log)
-        _check_identity(events, event)
+        events, legacy_sections = _read_journal(log)
         if kind == "suggestion" and event.get("proposal_id") is not None:
             raise ValueError("A suggestion's proposal ID is assigned by the journal")
         if kind == "change" and event.get("proposal_id") is None:
             raise ValueError("A candidate change needs a suggestion event ID")
-        _proposal(events, event.get("proposal_id"))
+        proposal = _proposal(events, event.get("proposal_id"))
+        if "parent" in event and not any(previous["id"] == event["parent"] for previous in events):
+            raise ValueError(f"Unknown journal parent: {event['parent']}")
+        if kind == "change":
+            if event.get("build_sha256") == proposal["build_sha256"]:
+                raise ValueError("An optimization entry requires changed operator source")
+            if "parent" not in event:
+                baseline = _find_run(events, proposal.get("comparison_run_id"))
+                event["parent"] = proposal.get("parent") or (baseline or proposal)["id"]
         if event.get("run_id") is not None:
             run = _find_run(events, event["run_id"])
-            if run is None or run["build_sha256"] != event["build_sha256"]:
+            if run is None or run["build_sha256"] != event.get("build_sha256"):
                 raise ValueError("The run does not match this event's build")
+            _adopt_case(event, run)
+            if kind == "analysis":
+                event["kernel_durations"] = run.get("kernel_durations", _durations_from_metrics(run["metrics"]))
+                comparison = dict(run["comparison"])
+                baseline = _find_run(events, run["comparison_run_id"])
+                if comparison["status"] == "compared" and baseline is not None:
+                    comparison["event_id"] = _analysis_reference(events, baseline, event.get("parent"))
+                event["comparison"] = comparison
         if kind == "suggestion" and event.get("comparison_run_id") is not None:
             before = _find_run(events, event["comparison_run_id"])
-            if before is None or before["build_sha256"] != event["build_sha256"]:
+            if before is None or before["build_sha256"] != event.get("build_sha256"):
                 raise ValueError("The suggestion's baseline run does not match its build")
-        return _write_event(log, text, events, event)
+            _adopt_case(event, before)
+        _check_identity(events, event)
+        return _write_event(log, events, legacy_sections, event)
 
 
 def _read_return(root: Path) -> tuple[dict, dict[str, str]]:
@@ -210,10 +419,22 @@ def _read_return(root: Path) -> tuple[dict, dict[str, str]]:
     if run.get("schema_version") != 1 or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise ValueError("Invalid profile run schema or run ID")
     for key in PROVENANCE_KEYS:
+        if key == "comparison_run_id" and manifest.get(key) == SAME_ROUND:
+            comparison_run = run.get(key)
+            if comparison_run is not None and (
+                not isinstance(comparison_run, str) or not RUN_ID.fullmatch(comparison_run) or comparison_run == run_id
+            ):
+                raise ValueError("Invalid same-round baseline run ID")
+            continue
         if run.get(key) != manifest.get(key):
             raise ValueError(f"Profile run does not match the workspace: {key}")
     if run.get("manifest_sha256") != _sha256(_artifact(root, "profile-manifest.json")):
         raise ValueError("Profile run does not match the workspace manifest digest")
+    for key in CASE_KEYS:
+        if run.get(key) is not None and run[key] != manifest.get(key):
+            raise ValueError(f"Profile run does not match the workspace: {key}")
+        if manifest.get(key) is not None:
+            run[key] = _require_digest(manifest[key], key)
     parent_sha256 = manifest.get("parent_manifest_sha256")
     if parent_sha256 is not None:
         _require_digest(parent_sha256, "parent_manifest_sha256")
@@ -244,10 +465,11 @@ def _read_return(root: Path) -> tuple[dict, dict[str, str]]:
     return run, artifact_digests
 
 
-def _csv_rows(path: Path, indices: set[int], delimiter: str | None) -> dict[int, list[str]]:
+def _csv_rows(path: Path, indices: set[int] | None = None, delimiter: str | None = None) -> dict[int, list[str]]:
     with path.open("rb") as stream:
         prefix = stream.read(2)
     encodings = ("utf-16",) if prefix in (b"\xff\xfe", b"\xfe\xff") else ("utf-8-sig", "gb18030")
+    last_index = max(indices) if indices is not None else None
     for encoding in encodings:
         try:
             with path.open(encoding=encoding, newline="") as stream:
@@ -261,10 +483,12 @@ def _csv_rows(path: Path, indices: set[int], delimiter: str | None) -> dict[int,
                     stream.seek(0)
                 rows = {}
                 for index, row in enumerate(csv.reader(stream, delimiter=separator, strict=True), 1):
-                    if index in indices:
+                    if indices is None or index in indices:
                         rows[index] = [cell.strip() for cell in row]
-                    if index == max(indices):
+                    if index == last_index:
                         return rows
+                if last_index is None:
+                    return rows
                 raise ValueError("Cited CSV row does not exist")
         except UnicodeDecodeError:
             continue
@@ -289,7 +513,7 @@ def _xcompute_evidence(root: Path, evidence: dict, metric: dict) -> str:
     if delimiter not in (None, ",", ";", "\t"):
         raise ValueError("CSV delimiter must be comma, semicolon or tab")
     field = _required_text(evidence.get("field"), "XCompute metric field")
-    path = _artifact(root, "output/summary.csv")
+    path = _artifact(root, evidence["path"])
     rows = _csv_rows(path, {row_number, header_number}, delimiter)
     header, row = rows[header_number], rows[row_number]
     raw = _csv_field(header, row, field)
@@ -308,9 +532,15 @@ def _xcompute_evidence(root: Path, evidence: dict, metric: dict) -> str:
     return raw
 
 
-def _evidence_file(root: Path, path: str, artifacts: dict[str, str]) -> None:
-    if not path.startswith("output/") or path in {"output/profile-run.json", *(f"output/{name}" for name in CSV_FILES)} or not path.endswith((".csv", ".json", ".log", ".txt")):
-        raise ValueError("Evidence must cite its own CSV/JSON/log/text file under output/")
+def _evidence_file(root: Path, path: str, artifacts: dict[str, str], *, benchmark=False) -> None:
+    profile_evidence = (
+        path.startswith("output/")
+        and path not in {"output/profile-run.json", *(f"output/{name}" for name in CSV_FILES)}
+        and path.endswith((".csv", ".json", ".log", ".txt"))
+    )
+    benchmark_csv = benchmark and path.startswith("perf_out/") and path.endswith(".csv")
+    if not (profile_evidence or benchmark_csv):
+        raise ValueError("Evidence must cite a file under output/ or a benchmark CSV under perf_out/")
     if path not in artifacts:
         artifacts[path] = _sha256(_artifact(root, path))
 
@@ -331,11 +561,13 @@ def _metric(root: Path, candidate: object, artifacts: dict[str, str]) -> dict:
     evidence = dict(_object(raw.get("evidence"), "metric evidence"))
     path = _required_text(evidence.get("path"), "metric evidence path")
     if metric["source"] == "xcompute":
-        if path != "output/summary.csv" or path not in artifacts:
-            raise ValueError("An XCompute metric must cite output/summary.csv")
+        if DISPATCH_SUMMARY.fullmatch(path):
+            _evidence_file(root, path, artifacts)
+        elif path != GUI_SUMMARY or path not in artifacts:
+            raise ValueError("An XCompute metric must cite a dispatch summary or output/summary.csv")
         evidence["csv_value"] = _xcompute_evidence(root, evidence, metric)
     elif metric["source"] == "benchmark":
-        _evidence_file(root, path, artifacts)
+        _evidence_file(root, path, artifacts, benchmark=True)
     else:
         raise ValueError("Metric source must be xcompute or benchmark")
     metric["evidence"] = evidence
@@ -378,6 +610,76 @@ def _elapsed_ns(metric: dict) -> float | None:
     return duration if math.isfinite(duration) else None
 
 
+def _durations_from_metrics(metrics: Sequence[dict]) -> list[dict]:
+    result = []
+    for metric in metrics:
+        if metric["source"] != "xcompute" or not DURATION_COLUMN.match(metric["name"].lower()):
+            continue
+        duration = _elapsed_ns(metric)
+        if duration is not None:
+            result.append({
+                "kernel": metric["kernel"], "row": metric["evidence"]["row"],
+                "duration_us": duration / 1000,
+            })
+    return result
+
+
+def _summary_durations(path: Path, metrics: Sequence[dict] = ()) -> list[dict]:
+    summaries = {row["row"]: row for row in _durations_from_metrics(metrics)}
+    rows = _csv_rows(path)
+    if not rows:
+        return list(summaries.values())
+    header = [column.lower() for column in rows.pop(1)]
+    kernel = next((header.index(name) for name in KERNEL_COLUMNS if name in header), None)
+    duration = next((index for index, name in enumerate(header) if DURATION_COLUMN.match(name)), None)
+    if kernel is None or duration is None:
+        return list(summaries.values())
+    units = next((header.index(name) for name in ("unit", "units") if name in header), None)
+    dispatch = header.index("dispatch id") if "dispatch id" in header else None
+    for number, row in rows.items():
+        if len(row) <= max(kernel, duration) or not row[kernel]:
+            continue
+        cell = NUMBER_CELL.fullmatch(row[duration])
+        if cell is None:
+            continue
+        labels = [header[duration], cell[2] or ""]
+        if units is not None and units < len(row):
+            labels.append(row[units])
+        times = {TIME_TO_NS[match[1]] for label in labels if (match := TIME_SUFFIX.search(label.lower()))}
+        if len(times) != 1:
+            continue
+        value = float(cell[1].replace(",", "")) * times.pop() / 1000
+        if math.isfinite(value) and value > 0:
+            summaries[number] = {"row": number, "kernel": row[kernel], "duration_us": value}
+            if dispatch is not None and dispatch < len(row):
+                summaries[number]["dispatch"] = row[dispatch]
+    return [summaries[number] for number in sorted(summaries)]
+
+
+def _record_durations(root: Path, event: dict) -> None:
+    by_path = {}
+    for metric in event["metrics"]:
+        if metric["source"] == "xcompute":
+            by_path.setdefault(metric["evidence"]["path"], []).append(metric)
+    paths = sorted(path for path in by_path if DISPATCH_SUMMARY.fullmatch(path))
+    if not paths and GUI_SUMMARY in event["artifacts"]:
+        paths = [GUI_SUMMARY]
+    if not paths:
+        return
+    durations = []
+    errors = []
+    for path in paths:
+        metrics = by_path.get(path, [])
+        try:
+            durations.extend(_summary_durations(_artifact(root, path), metrics))
+        except ValueError as error:
+            durations.extend(_durations_from_metrics(metrics))
+            errors.append(str(error))
+    event["kernel_durations"] = durations
+    if errors:
+        event["summary_error"] = "\n".join(errors)
+
+
 def _compare(events: list[dict], event: dict, proposal: dict | None) -> dict:
     before_id = event["comparison_run_id"]
     if before_id is None and proposal is None:
@@ -410,7 +712,7 @@ def _compare(events: list[dict], event: dict, proposal: dict | None) -> dict:
         })
     if not changes:
         return {"status": "incompatible", "reason": "no_matching_time_metrics", "metrics": []}
-    return {"status": "compared", "metrics": changes}
+    return {"status": "compared", "event_id": _analysis_reference(events, before), "metrics": changes}
 
 
 def _incomparability(before: dict | None, event: dict, proposal: dict | None) -> str | None:
@@ -444,13 +746,15 @@ def ingest(log: Path, root: Path, report: dict) -> dict:
         key: run.get(key)
         for key in (*PROVENANCE_KEYS, "run_id", "environment", "manifest_sha256", "parent_manifest_sha256")
     }
+    event.update({key: run[key] for key in CASE_KEYS if run.get(key) is not None})
     event.update(
         normalized, type="return", artifacts=artifacts, artifact_sha256=artifact_digest,
         report_sha256=report_digest, missing_csv=[name for name in CSV_FILES if f"output/{name}" not in artifacts],
         effective_configs=run.get("effective_configs", []),
     )
+    _record_durations(root, event)
     with _journal_lock(log):
-        text, events = _read_journal(log)
+        events, legacy_sections = _read_journal(log)
         _check_identity(events, event)
         previous = _find_run(events, event["run_id"])
         if previous is not None:
@@ -458,10 +762,11 @@ def ingest(log: Path, root: Path, report: dict) -> dict:
                 raise ValueError(f"A different return already uses run ID {event['run_id']}")
             if previous["report_sha256"] != report_digest:
                 raise ValueError(f"A different report already uses run ID {event['run_id']}")
+            _write_journal(log, events, legacy_sections)
             return previous
         proposal = _proposal(events, event["proposal_id"])
         event["comparison"] = _compare(events, event, proposal)
-        return _write_event(log, text, events, event)
+        return _write_event(log, events, legacy_sections, event)
 
 
 def main() -> int:
@@ -470,20 +775,25 @@ def main() -> int:
     append_parser = commands.add_parser("append", help="record analysis, suggestion or change")
     append_parser.add_argument("log", type=Path)
     append_parser.add_argument("--record", type=Path, required=True)
+    append_parser.add_argument("--summary", type=Path, help="read kernel durations for an unbound analysis")
     ingest_parser = commands.add_parser("ingest", help="bind a profiling return and compare verified metrics")
     ingest_parser.add_argument("log", type=Path)
     ingest_parser.add_argument("root", type=Path)
     ingest_parser.add_argument("--report", type=Path, required=True)
     show_parser = commands.add_parser("show", help="read all numbered events as JSON")
     show_parser.add_argument("log", type=Path)
+    migrate_parser = commands.add_parser("migrate", help="move legacy events into the sidecar and render Markdown")
+    migrate_parser.add_argument("log", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "append":
-            result = append(args.log, _read_object(args.record))
+            result = append(args.log, _read_object(args.record), args.summary)
         elif args.command == "ingest":
             result = ingest(args.log, args.root, _read_object(args.report))
+        elif args.command == "migrate":
+            result = migrate(args.log)
         else:
-            _, result = _read_journal(args.log)
+            result, _ = _read_journal(args.log)
         print(json.dumps(result, ensure_ascii=True, indent=2, allow_nan=False))
     except (ValueError, OSError) as error:
         parser.exit(2, f"{error}\n")

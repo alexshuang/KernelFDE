@@ -46,8 +46,10 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 优化 kernel 时，只需引用 `@skills/kernel-optimize/SKILL.md` 并给出源码或 profiling 目录。识别为 HCU Triton 后，入口会指示 Codex 读取 HCU Triton 优化技能和匹配的参考。已将技能部署到 Codex 可发现的位置时，可以直接使用 `$kernel-optimize`。
 
 1. 提取算子。提供源文件、入口符号和可用的 PT dump。已有独立算子包时，可从现有包生成 profiling 目录。
-2. 在 HCU 上用 `python prof_<stem>.py -p <hash>` 生成并运行单 PT 环境。目录包含算子代码、`inputs/`、脚本和 `profile-manifest.json`。用户在 XCompute 中将这轮报告导出为 `output/summary.csv`、`output/details.csv` 和 `output/thread_trace.csv`。
-3. 把独立目录连同 `output/profile-run.json`、CSV、`.amdgcn`、`.ttgir`、`.llir` 以及数值校验与 benchmark 结果带回。Codex 为算子维护专用 skill，将性能、依据和建议写入 `优化日志.md`。每条可实施建议单独交付带 `changes.patch` 的目录和 ZIP。
-4. 解压候选包，在其根目录执行 `bash prof.sh` 和交付时给出的校验命令。回传后按建议编号关联合适的上一轮结果。XCompute 的 kernel 耗时与独立 benchmark 各自对比。
+2. 在 HCU 上用 `python prof_<stem>.py -p <hash>` 生成并运行单 PT 环境。仓库中的 [profiling 生成器](skills/standalone-triton-op/scripts/render_profiling.py) 提供共享 `prof.py` 和 `prof.sh` 模板。目录包含源码和脚本的 Git 提交、`inputs/` 和 `profile-manifest.json`。`xcu stats` 导出的 kernel metrics 展平到 `output/`，同时保留可用的派发耗时表和导出记录。 [XCompute profiling 分析](skills/hcu-triton-optimization/references/xcompute-profiling.md)
+3. 带回本轮 `output/` 中的运行记录、AMDGCN、TTGIR、XCD metrics 和派发耗时表，以及数值校验与 benchmark 结果。Codex 在临时工作区准备基线和各改动的 patch，再用 [轮次生成器](skills/kernel-optimize/scripts/build_round.py) 生成 `baseline/`、各单项候选及保留独立 Git 提交的 `full_opts/`。每项附 `changes.patch`，整轮交付一个同名 ZIP。 [profiling 材料清单](skills/hcu-triton-optimization/references/xcompute-profiling.md)
+4. 在 HCU 上解压整个轮次 ZIP，在轮次根目录执行 `python3 run_round.py`。候选通过相对软链接共享基线 PT。基线只跑 benchmark，默认只对 `full_opts` 跑 benchmark 和 profiling。加 `--all-candidates` 可测全部候选，加 `--hbm-bandwidth` 会在基线和候选之前测 HBM。脚本写出四列汇总 `candidates/optimize_summary_*.csv`，并在轮次根目录生成 `<轮次目录名>-return.tar.gz` 供回传。
 
-HCU Triton 的 profiling 环境需要 Python、HCU Triton、PyTorch、tritonx、Bash、xprof 和 `opt_config_cli`。已有目录可以按 [profiling 交接清单](skills/standalone-triton-op/references/profile-workspace.md) 补建文件清单并重跑。日志格式、候选打包命令和回传示例见 [算子优化工作流](skills/kernel-optimize/references/workflow.md)。
+算子目录中的 `优化日志.md` 使用「分析」和「优化」条目。分析记录耗时、可比收益、瓶颈和建议。优化记录实际改动、候选提交的短 SHA 和相对项目根目录的候选路径。日志工具将用于检索和关联的事件保存到同目录的 `优化日志.events.json`。
+
+维护生成逻辑时改 `skills/` 下的程序和模板，`output/` 保存运行结果、日志与生成的交付包。已有目录用 `render_profiling.py prepare` 在新工作区更新脚本和校验清单。HCU Triton profiling 需要 Git、Python、HCU Triton、PyTorch、tritonx、Bash、xprof、xcu 和 `opt_config_cli`。 [profiling 交接清单](skills/standalone-triton-op/references/profile-workspace.md) · [算子优化工作流](skills/kernel-optimize/references/workflow.md)
