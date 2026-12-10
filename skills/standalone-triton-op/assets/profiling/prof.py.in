@@ -14,14 +14,16 @@ def main():
 
     import tritonx
     from profile_environment import write_profile_environment
-    from @TUNE_MODULE@ import @ENTRY@ as target
+    from @PROFILE_MODULE@ import @ENTRY@ as target
 
     replay = tritonx.replay_inputs(target)
     replay.replay_all()
     if args.bench:
         (root / "perf_out" / root.stem).mkdir(parents=True, exist_ok=True)
         replay.benchmark(save_path=f"perf_out/{root.stem}")
-    write_profile_environment(root / "output" / "profile-environment.json")
+    environment = root / "output" / "profile-environment.json"
+    if args.bench or not environment.is_file():
+        write_profile_environment(environment)
 
 
 if __name__ == "__main__":

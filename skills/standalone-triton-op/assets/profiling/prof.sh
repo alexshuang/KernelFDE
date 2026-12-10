@@ -1,36 +1,50 @@
 #!/usr/bin/env bash
 set -eo pipefail
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-bench_only=false
-if [[ "${1:-}" == --bench-only ]]; then
-    bench_only=true
-    shift
-fi
-stamp=${1:-$(date +%Y%m%d%H%M%S)}
-if [[ $# -gt 1 || ! "$stamp" =~ ^[0-9]{12}([0-9]{2})?$ ]]; then
-    echo "Usage: bash prof.sh [--bench-only] [YYYYMMDDHHMM[SS]]" >&2
+usage() {
+    echo "Usage: bash prof.sh [--bench-only|--benchmark] [YYYYMMDDHHMM[SS]]" >&2
+    echo "       bash prof.sh --profile-only|--discard-benchmark-cache <benchmark-run-id>" >&2
     exit 2
+}
+action=full
+case "${1:-}" in
+    --bench-only|--benchmark)
+        action=${1#--}
+        shift
+        ;;
+    --profile-only|--discard-benchmark-cache)
+        action=${1#--}
+        run_id=${2:-}
+        [[ $# -eq 2 && "$run_id" =~ ^[a-f0-9]{32}$ ]] || usage
+        ;;
+esac
+if [[ "$action" == full || "$action" == bench-only || "$action" == benchmark ]]; then
+    stamp=${1:-$(date +%Y%m%d%H%M%S)}
+    [[ $# -le 1 && "$stamp" =~ ^[0-9]{12}([0-9]{2})?$ ]] || usage
 fi
 
 shopt -s nullglob globstar
 # @PROFILE_ENV_EXPORTS@
+profile_mode=@PROFILE_MODE@
+dispatch_mode=@DISPATCH_MODE@
+if [[ "$dispatch_mode" == all ]]; then
+    unset TRITON_HCUTUNE_PERF_MODE TRITON_HCUTUNE_COMPILE_ONLY TRITON_HCUTUNE_CONFIGS_SHARDING
+    unset KERNELFDE_GROUPED_PROFILE_CFG KERNELFDE_GROUPED_PROFILE_ROUTE
+fi
 extra_trace_kernels=${KERNELFDE_XPROF_EXTRA_KERNELS:-}
-if [[ "$bench_only" == false && -n "$extra_trace_kernels" ]] \
+if [[ ( "$action" == full || "$action" == profile-only ) && -n "$extra_trace_kernels" ]] \
     && [[ ! "$extra_trace_kernels" =~ ^[a-zA-Z_][a-zA-Z_0-9]*(,[a-zA-Z_][a-zA-Z_0-9]*)*$ ]]; then
     echo "KERNELFDE_XPROF_EXTRA_KERNELS expects comma-separated kernel identifiers" >&2
     exit 2
 fi
 tools=(python)
-if [[ "$bench_only" == false ]]; then
-    tools+=(xprof xcu opt_config_cli)
+if [[ "$action" == full || "$action" == profile-only ]]; then
+    tools+=(xprof xcu)
 fi
-for tool in "${tools[@]}"; do
-    if ! command -v "$tool" >/dev/null; then
-        echo "Missing required command: $tool" >&2
-        exit 1
-    fi
-done
+if [[ "$profile_mode" == tuned && ( "$action" == full || "$action" == benchmark ) ]]; then
+    tools+=(opt_config_cli)
+fi
 
 lock=.prof.lock
 if ! mkdir -- "$lock"; then
@@ -38,11 +52,15 @@ if ! mkdir -- "$lock"; then
     exit 1
 fi
 cache_dir=
+keep_cache=false
+profile_output=output
 xcu_dir=
 xcu_tmp=
 cleanup() {
     local status=$?
-    if [[ "$cache_dir" == "$PWD/.triton-cache."?????? ]]; then
+    if [[ "$keep_cache" == false && "${cache_dir%/*}" == "$PWD" && ! -L "$cache_dir" ]] \
+        && [[ "${cache_dir##*/}" =~ ^\.triton-cache\.([a-zA-Z0-9]{6}|[a-f0-9]{32})$ ]] \
+        && [[ -d "$cache_dir" && "$(cd -P -- "$cache_dir" && pwd -P)" == "$cache_dir" ]]; then
         rm -rf -- "$cache_dir"
     fi
     if [[ -n "$xcu_tmp" && "$xcu_dir" == "$xcu_tmp/kernelfde-xcu."?????? && ! -L "$xcu_dir" ]] \
@@ -50,11 +68,34 @@ cleanup() {
         rm -rf -- "$xcu_dir"
     fi
     rmdir -- "$lock"
-    if (( status != 0 )); then
+    if (( status != 0 )) && [[ "$action" == profile-only ]]; then
+        echo "Profiling failed for benchmark $run_id; retained benchmark output." >&2
+    elif (( status != 0 )); then
         echo "Profiling failed. See $PWD/output for this run's logs." >&2
     fi
 }
 trap cleanup EXIT
+
+if [[ "$action" == profile-only || "$action" == discard-benchmark-cache ]]; then
+    cache_dir="$PWD/.triton-cache.$run_id"
+    if [[ -L "$cache_dir" || ( -e "$cache_dir" && ! -d "$cache_dir" ) ]]; then
+        echo "Expected a real benchmark cache: $cache_dir" >&2
+        exit 1
+    fi
+    if [[ "$action" == discard-benchmark-cache ]]; then
+        exit 0
+    fi
+    if [[ ! -d "$cache_dir" ]]; then
+        echo "No benchmark cache for run $run_id" >&2
+        exit 1
+    fi
+fi
+for tool in "${tools[@]}"; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Missing required command: $tool" >&2
+        exit 1
+    fi
+done
 
 for directory in output perf_out; do
     if [[ -L "$directory" || ( -e "$directory" && ! -d "$directory" ) ]]; then
@@ -75,39 +116,91 @@ preserve_previous() {
     mv -- "$directory" "$previous"
 }
 
-run_token="$(python profile_workspace.py begin .)"
+if [[ "$action" == profile-only ]]; then
+    run_token="$(python profile_workspace.py resume . --run-id "$run_id" --tuning-mode "$profile_mode")"
+    profile_output="${cache_dir##*/}/profile-output"
+    mkdir -- "$profile_output"
+else
+    run_token="$(python profile_workspace.py begin .)"
+fi
 inputs=(inputs/*.pt)
 if [[ ${#inputs[@]} -ne 1 || ! -f "${inputs[0]:-}" ]]; then
     echo "Expected exactly one selected PT in $PWD/inputs" >&2
     exit 1
 fi
-preserve_previous output
-preserve_previous perf_out
-mkdir -- output
-cache_dir="$(mktemp -d "$PWD/.triton-cache.XXXXXX")"
+if [[ "$action" != profile-only ]]; then
+    preserve_previous output
+    preserve_previous perf_out
+    mkdir -- output
+    if [[ "$action" == benchmark ]]; then
+        run_id="$(python -c 'import json, sys; print(json.loads(sys.argv[1])["run_id"])' "$run_token")"
+        [[ "$run_id" =~ ^[a-f0-9]{32}$ ]] || usage
+        cache_dir="$PWD/.triton-cache.$run_id"
+        mkdir -- "$cache_dir"
+    else
+        cache_dir="$(mktemp -d "$PWD/.triton-cache.XXXXXX")"
+    fi
+fi
 export TRITON_CACHE_DIR="$cache_dir"
-export TRITON_HCUTUNE=1
-export TRITON_PRINT_AUTOTUNING=1
+if [[ "$profile_mode" == tuned ]]; then
+    export TRITON_HCUTUNE=1
+    export TRITON_PRINT_AUTOTUNING=1
+else
+    unset TRITON_HCUTUNE TRITON_PRINT_AUTOTUNING
+fi
 
 finish_run() {
-    python profile_workspace.py finish . --token "$run_token" --environment output/profile-environment.json
+    python profile_workspace.py finish . --token "$run_token" --environment output/profile-environment.json "$@"
 }
 
-python prof.py --bench 2>&1 | tee output/warmup.log
-if [[ "$bench_only" == true ]]; then
+if [[ "$action" != profile-only ]]; then
+    python prof.py --bench 2>&1 | tee output/warmup.log
+fi
+if [[ "$action" == bench-only ]]; then
     finish_run
     exit 0
 fi
+if [[ "$action" == benchmark ]]; then
+    if [[ "$profile_mode" == tuned ]]; then
+        kernels="$(python collect_profile_artifacts.py kernels "$cache_dir")"
+        python profile_environment.py export-benchmark "$cache_dir" output "$kernels" 2>&1 | tee output/benchmark-configs.log
+    fi
+    finish_run --tuning-mode "$profile_mode"
+    keep_cache=true
+    exit 0
+fi
 
-kernels="$(python collect_profile_artifacts.py kernels "$cache_dir")"
-trace_kernels="$kernels${extra_trace_kernels:+,$extra_trace_kernels}"
+kernels=
+if [[ "$profile_mode" == tuned && ( "$action" == full || "$dispatch_mode" == filtered ) ]]; then
+    kernels="$(python collect_profile_artifacts.py kernels "$cache_dir")"
+elif [[ "$dispatch_mode" == filtered ]]; then
+    kernels="$(python profile_environment.py native-kernels "$cache_dir")"
+fi
+kernel_filter=()
+trace_kernels=
+if [[ "$dispatch_mode" == filtered ]]; then
+    if [[ -z "$kernels" ]]; then
+        echo "No kernels discovered during warmup; cannot run filtered profiling." >&2
+        exit 1
+    fi
+    trace_kernels="$kernels${extra_trace_kernels:+,$extra_trace_kernels}"
+    kernel_filter=(--kernels "$trace_kernels")
+fi
 touch "$cache_dir/xprof-start"
 sections=speed_of_light,memory_workload,occupancy,memory_chart,instruction_statistics,compute_workload,scheduler_statistics,wave_state,cache_counter,util,umc_statistics,utcl2_statistics
 xprof --enable-sqtt --target-cu 1 --sections "$sections" \
-    --output-dir output --kernels "$trace_kernels" python prof.py 2>&1 | tee output/xprof.log
-python collect_profile_artifacts.py collect "$cache_dir" output "$kernels" 2>&1 | tee output/export.log
+    --output-dir "$profile_output" "${kernel_filter[@]}" python prof.py 2>&1 | tee "$profile_output/xprof.log"
+if [[ "$profile_mode" == tuned ]]; then
+    if [[ "$action" == profile-only ]]; then
+        python profile_environment.py collect-tuned "$cache_dir" "$profile_output" 2>&1 | tee "$profile_output/export.log"
+    else
+        python collect_profile_artifacts.py collect "$cache_dir" output "$kernels" 2>&1 | tee output/export.log
+    fi
+else
+    python profile_environment.py collect-native "$cache_dir" "$profile_output" 2>&1 | tee "$profile_output/export.log"
+fi
 
-traces=(output/**/*.perf)
+traces=("$profile_output"/**/*.perf)
 if [[ ${#traces[@]} -eq 0 ]]; then
     echo "No current xprof .perf files found in $PWD/output" >&2
     exit 1
@@ -140,8 +233,9 @@ for trace in "${traces[@]}"; do
     trace_index=$((trace_index + 1))
     trace_dir="$xcu_dir/trace$trace_index"
     mkdir -- "$trace_dir"
-    printf 'Exporting %s to %s\n' "$trace" "$trace_dir" | tee -a output/xcu.log
-    xcu stats -P "$trace" -S "$stats_sections" -D "$trace_dir" -F csv 2>&1 | tee -a output/xcu.log
+    printf 'Exporting output/%s to %s\n' "${trace#"$profile_output/"}" "$trace_dir" | tee -a "$profile_output/xcu.log"
+    xcu stats -P "$trace" -S "$stats_sections" -D "$trace_dir" -F csv \
+        --sqtt-sections dispatch_summary,cu_balance,hot_inst,bubbles 2>&1 | tee -a "$profile_output/xcu.log"
 
     result_index=0
     has_metrics=false
@@ -182,13 +276,42 @@ for index in "${!xcu_sources[@]}"; do
     if [[ "${xcu_counts["$name"]}" -gt 1 ]]; then
         name="${name%.csv}_${xcu_suffixes[index]}.csv"
     fi
-    if [[ -e "$csv_dir/$name" || -e "output/$name" || -L "output/$name" ]]; then
+    if [[ -e "$csv_dir/$name" || -e "$profile_output/$name" || -L "$profile_output/$name" ]]; then
         echo "XCU CSV export would overwrite output/$name" >&2
         exit 1
     fi
-    cp -- "${xcu_sources[index]}" "$csv_dir/$name"
-    printf 'XCU CSV %s -> output/%s\n' "${xcu_sources[index]}" "$name" | tee -a output/xcu.log
+    destination="$csv_dir/$name"
+    mkdir -p -- "${destination%/*}"
+    cp -- "${xcu_sources[index]}" "$destination"
+    printf 'XCU CSV %s -> output/%s\n' "${xcu_sources[index]}" "$name" | tee -a "$profile_output/xcu.log"
 done
-cp -- "$csv_dir"/*.csv output/
+if [[ -d "$csv_dir/xcu" && ( -e "$profile_output/xcu" || -L "$profile_output/xcu" ) ]]; then
+    echo "XCU CSV export would overwrite output/xcu" >&2
+    exit 1
+fi
+cp -R -- "$csv_dir"/* "$profile_output/"
 
-finish_run
+python - "$run_token" "$dispatch_mode" "$profile_mode" "$trace_kernels" "$profile_output" "${traces[@]}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+token, mode, tuning_mode, kernels, staging, *traces = sys.argv[1:]
+output = Path(staging)
+document = {
+    "schema_version": 1,
+    "run_id": json.loads(token)["run_id"],
+    "mode": mode,
+    "tuning_mode": tuning_mode,
+    "kernels": list(dict.fromkeys(kernels.split(","))) if kernels else [],
+    "trace_paths": [f"output/{Path(trace).relative_to(output).as_posix()}" for trace in traces],
+    "dispatch_summaries": sorted(f"output/{path.name}" for path in output.glob("dispatch_summary*.csv")),
+}
+(output / "dispatch-coverage.json").write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+PY
+
+if [[ "$action" == profile-only ]]; then
+    python profile_environment.py publish-profile "$profile_output"
+else
+    finish_run
+fi

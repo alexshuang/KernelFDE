@@ -44,7 +44,8 @@ class JournalTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def workspace(self, name, *, proposal=None, comparison=None, device="gfx938", pt="input", parent=None, shape=None):
+    def workspace(self, name, *, proposal=None, comparison=None, device="gfx938", pt="input", parent=None, shape=None,
+                  git_commit=None, parent_git_commit=None):
         root = self.root / name
         (root / "output").mkdir(parents=True)
         build = digest(name)
@@ -58,6 +59,10 @@ class JournalTests(unittest.TestCase):
             shape_digest = digest(shape)
             case_digest = hashlib.sha256(bytes.fromhex(manifest["code_sha256"]) + bytes.fromhex(shape_digest))
             manifest.update(input_shape_sha256=shape_digest, case_sha256=case_digest.hexdigest())
+        if git_commit is not None:
+            manifest["git_commit"] = git_commit
+        if parent_git_commit is not None:
+            manifest["parent_git_commit"] = parent_git_commit
         manifest_path = root / "profile-manifest.json"
         write_json(manifest_path, manifest)
         run = dict(
@@ -77,6 +82,74 @@ class JournalTests(unittest.TestCase):
             "text": "Reduce the number of waves per workgroup.", "comparison_run_id": baseline["run_id"],
         })
         return root, baseline, suggestion
+
+    def replay_round(self):
+        round_id = "d68003c5d066-20261210113000"
+        name = "lazy-softmax"
+        alias = f"{round_id}-reuse-{name}"
+        baseline_commit, candidate_commit, carried_commit = (digest(item)[:40] for item in ("base", "new", "old"))
+        root = self.root / round_id
+        baseline_root = self.workspace(f"{round_id}/baseline", git_commit=baseline_commit)
+        baseline = journal.ingest(self.log, baseline_root, report())
+        candidate = self.workspace(f"{round_id}/candidates/{name}", proposal=alias, comparison="same-round",
+                                   parent=baseline["manifest_sha256"], git_commit=candidate_commit,
+                                   parent_git_commit=baseline_commit)
+        run_path = candidate / "output/profile-run.json"
+        run = json.loads(run_path.read_bytes())
+        write_json(run_path, dict(run, comparison_run_id=baseline["run_id"]))
+        write_json(root / "round.json", {
+            "schema_version": 1, "phase": "round", "round_id": round_id, "candidates": [name],
+            "case_commits": {"baseline": baseline_commit, name: candidate_commit},
+            "carried_from": {name: carried_commit},
+        })
+        return root, baseline, candidate, alias, carried_commit
+
+    def test_replay_suggestion_alias_is_persisted_and_compares_with_new_baseline(self):
+        _, _, previous = self.baseline_and_proposal()
+        root, baseline, candidate, alias, carried_commit = self.replay_round()
+        with self.assertRaisesRegex(ValueError, "Unknown suggestion event"):
+            journal.ingest(self.log, candidate, report())
+        suggestion, = journal.record_replay_suggestions(self.log, root)
+        self.assertEqual(suggestion["proposal_id"], suggestion["id"])
+        self.assertEqual(suggestion["build_sha256"], baseline["build_sha256"])
+        self.assertEqual(suggestion["replay"]["alias"], alias)
+        self.assertEqual(suggestion["replay"]["carried_from"], carried_commit)
+        self.assertEqual(suggestion["replay"]["baseline_manifest_sha256"], baseline["manifest_sha256"])
+        sidecar = self.sidecar.read_bytes()
+        self.assertEqual(journal.record_replay_suggestions(self.log, root), [suggestion])
+        self.assertEqual(self.sidecar.read_bytes(), sidecar)
+        self.assertEqual(journal._read_journal(self.log)[0][1], previous)
+        self.assertNotIn(suggestion["id"], self.log.read_text(encoding="utf-8"))
+
+        (candidate / "output/summary.csv").write_text("kernel,duration\nstage1,50 us\n", encoding="utf-8")
+        result = journal.ingest(self.log, candidate, report(50))
+        self.assertEqual(result["proposal_id"], alias)
+        self.assertEqual(result["comparison"]["event_id"], baseline["id"])
+        self.assertEqual(result["comparison"]["metrics"][0]["speedup"], 2)
+
+    def test_replay_suggestion_rejects_conflicting_origin_and_wrong_candidate_parent(self):
+        root, _, candidate, _, _ = self.replay_round()
+        journal.record_replay_suggestions(self.log, root)
+        sidecar = self.sidecar.read_bytes()
+        descriptor_path = root / "round.json"
+        descriptor = json.loads(descriptor_path.read_bytes())
+        descriptor["carried_from"]["lazy-softmax"] = digest("other commit")[:40]
+        write_json(descriptor_path, descriptor)
+        with self.assertRaisesRegex(ValueError, "Conflicting replay suggestion alias"):
+            journal.record_replay_suggestions(self.log, root)
+
+        manifest_path = candidate / "profile-manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest["parent_manifest_sha256"] = digest("different baseline")
+        write_json(manifest_path, manifest)
+        run_path = candidate / "output/profile-run.json"
+        run = json.loads(run_path.read_bytes())
+        write_json(run_path, dict(run, manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest()))
+        with self.assertRaisesRegex(ValueError, "does not match the round manifest"):
+            journal.record_replay_suggestions(self.log, root)
+        with self.assertRaisesRegex(ValueError, "does not match its registered replay suggestion"):
+            journal.ingest(self.log, candidate, report())
+        self.assertEqual(self.sidecar.read_bytes(), sidecar)
 
     def test_linked_candidate_compares_and_reuses_return(self):
         _, baseline, suggestion = self.baseline_and_proposal()
