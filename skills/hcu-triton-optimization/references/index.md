@@ -4,13 +4,13 @@
 
 1. 用算子名、入口或 kernel 符号查**算子专用技能**。它记录具体实现、输入契约和按 kernel 归纳的经验。
 2. 用算子语义、数据布局或热点症状查**算子族技能**。应用经验前核对目标实现和设备是否满足条目中的条件。
-3. 使用 [HCU Triton 优化技能](../SKILL.md) 的通用诊断方法核对新材料。索引不匹配时，从源码和本轮证据开始分析。
+3. 以当前基线的源码、派发、XCD 指标和编译产物为依据选候选。用命中的经验形成假设，并继续分析索引未覆盖的热点。 [HCU Triton 优化技能](../SKILL.md)
 
 ## 算子专用技能
 
 在 `operators/<算子标识>-optimization/SKILL.md` 建立条目后，在本节添加算子入口、常见 kernel 符号和技能链接。
 
-- [`decode_attention_fwd`](operators/decode-attention-fwd-optimization/SKILL.md) · `_fwd_grouped_kernel_stage1`、`_fwd_kernel_stage2`、FP8 HND paged KV、grid 局部性、V 页内连续性。
+- [`decode_attention_fwd`](operators/decode-attention-fwd-optimization/SKILL.md) · `_fwd_grouped_kernel_stage1`、`_fwd_kernel_stage2`、FP8 HND paged KV、HBM 读带宽、VGPR 驻留、主循环 VALU、V 页内宽读和单 split 融合。
 
 ## 算子族技能
 

@@ -47,8 +47,8 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 
 1. 提取算子。提供源文件、入口符号和可用的 PT dump。已有独立算子包时，可从现有包生成 profiling 目录。
 2. 在 HCU 上用 `python prof_<stem>.py -p <hash>` 生成并运行单 PT 环境。仓库中的 [profiling 生成器](skills/standalone-triton-op/scripts/render_profiling.py) 提供共享 `prof.py` 和 `prof.sh` 模板。目录包含源码和脚本的 Git 提交、`inputs/` 和 `profile-manifest.json`。`xcu stats` 导出的 kernel metrics 展平到 `output/`，同时保留可用的派发耗时表和导出记录。 [XCompute profiling 分析](skills/hcu-triton-optimization/references/xcompute-profiling.md)
-3. 带回本轮 `output/` 中的运行记录、AMDGCN、TTGIR、XCD metrics 和派发耗时表，以及数值校验与 benchmark 结果。Codex 在临时工作区准备基线和各改动的 patch，再用 [轮次生成器](skills/kernel-optimize/scripts/build_round.py) 生成 `baseline/`、各单项候选及保留独立 Git 提交的 `full_opts/`。每项附 `changes.patch`，整轮交付一个同名 ZIP。 [profiling 材料清单](skills/hcu-triton-optimization/references/xcompute-profiling.md)
-4. 在 HCU 上解压整个轮次 ZIP，在轮次根目录执行 `python3 run_round.py`。候选通过相对软链接共享基线 PT。基线只跑 benchmark，默认只对 `full_opts` 跑 benchmark 和 profiling。加 `--all-candidates` 可测全部候选，加 `--hbm-bandwidth` 会在基线和候选之前测 HBM。脚本写出四列汇总 `candidates/optimize_summary_*.csv`，并在轮次根目录生成 `<轮次目录名>-return.tar.gz` 供回传。
+3. 把初始 profiling ZIP 或 `*-return.zip` 交给 Codex。从通过数值校验且耗时下降超过 3% 的可比候选中选最快的作为新基线，沿用其已测配置。在新基线上逐项重放其他达标改动，再根据新基线的实测热点提出新候选。交付包使用新的 `<输入标识>-<时间戳>.zip`。
+4. 在 HCU 上解压整轮并运行 `python3 run_round.py`。先跑所有方案的 benchmark 和随包数值校验，再按 `-p` / `--profile-level` 采样候选。`1` 为默认值，只采样最快的达标候选。`2` 采样所有达标候选。`3` 采样所有数值校验通过的候选。加 `--hbm-bandwidth` 可先测 HBM。汇总记录 Git 提交和运行 ID，回传同目录的 `<输入标识>-<时间戳>-return.zip`。 [算子优化工作流](skills/kernel-optimize/references/workflow.md)
 
 算子目录中的 `优化日志.md` 使用「分析」和「优化」条目。分析记录耗时、可比收益、瓶颈和建议。优化记录实际改动、候选提交的短 SHA 和相对项目根目录的候选路径。日志工具将用于检索和关联的事件保存到同目录的 `优化日志.events.json`。
 

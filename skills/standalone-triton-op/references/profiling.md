@@ -22,6 +22,8 @@ python skills/standalone-triton-op/scripts/render_profiling.py render profiling_
 
 ## 调优、采样和导出
 
+独立初始包和显式调优候选从调优入口运行并导出 winner。轮次基线与普通候选从原生入口读取本地 `config/`，构建器在交付前用选定 PT 核对 key。轮次先跑 benchmark 和数值校验，再复用同一次运行缓存为 `run_round.py -p` 选中的候选执行 xprof。默认只采样通过数值校验、整算子耗时下降超过 3% 的可比候选中最快的一项。原生预跑从本轮缓存生成的 `.amdgcn` 文件取得 kernel 名。需要完整派发表时，可在生成独立 profiling 脚本时显式启用 `--full-capture`。 [优化工作流](../../kernel-optimize/references/workflow.md#逐轮复测)
+
 `bash prof.sh` 执行完整采样，启动前检查 xprof、xcu、`opt_config_cli`。`bash prof.sh --bench-only` 调优并测 benchmark，结果写入 `perf_out/`，同时写入 `output/profile-run.json`。两种模式都使用 `.prof.lock` 避免并发写入，把已有 `output/` 和 `perf_out/` 移到带时间戳的历史目录，重名时追加序号。
 
 每次创建空的 `TRITON_CACHE_DIR`，设置 `TRITON_HCUTUNE=1` 和 `TRITON_PRINT_AUTOTUNING=1`，先用 `python prof.py --bench` 对选中 PT 调优和测速。完整采样再从本轮 `configs/<kernel>/<设备标签>/` 下新生成的 `config.json` 取 kernel、设备标签和 winner 配置。将这些 kernel 按逗号连接交给 xprof，单 kernel 用例只传一项。随后使用同一 `TRITON_CACHE_DIR`、PT 和 tune 入口运行 xprof，核对采样实际命中本轮 winner。用 `tee` 将日志同时写入终端和 `output/`，由 `pipefail` 传递失败。

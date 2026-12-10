@@ -20,39 +20,31 @@ HCU Triton 的算子和算子族知识按 [HCU Triton 优化技能](../../hcu-tr
 
 以下命令中的 `LOG_TOOL` 为本技能的 `scripts/optimization_log.py`，`WORKSPACE_TOOL` 为 `standalone-triton-op/scripts/profile_workspace.py`。把占位符替换为实际路径。
 
-### 本轮目录与调优基线
+### 逐轮复测
 
-沿用选定 PT 文件名中的输入标识，例如 `d68003c5d066`。以本轮创建时间生成一次 `YYYYMMDDHHMMSS`，目录和 ZIP 复用同一个时间戳。日志与事件文件在算子目录中跨轮维护。
+初始 profiling ZIP 和 `<输入标识>-<时间戳>-return.zip` 都可作为下一轮输入，完整解压目录也可。收到回传先用 `build_round.py inspect` 确认基线及可重放的候选。比对同轮运行、同一 PT、设备、运行栈、benchmark 工作量和数值校验。至少一条匹配的整算子 benchmark 耗时下降超过 3%，且所有匹配行均无退化，才可晋级或重放。耗时下降率使用 `1 - 候选耗时 / 基线耗时`。基线为 100 µs 时，低于 97 µs 才跨过门槛。多行按逐行加速比的几何平均排序，同分沿用提案顺序。最快的达标候选成为新基线，暂无达标项时沿用原基线。
 
-```text
-output/optimization/decode_attention_fwd/
-  优化日志.md
-  优化日志.events.json
-  d68003c5d066-<YYYYMMDDHHMMSS>/
-    run_round.py
-    hbm_bandwidth.py
-    baseline/
-    candidates/
-      nonnegative-stride/
-      head-first/
-      guarded-v-page/
-      full_opts/
-  d68003c5d066-<YYYYMMDDHHMMSS>.zip
-```
+新基线保留入选源码和已经测过的配置。普通方案从 `config/` 原样复制 winner，入选调优候选使用它本次导出的 winner，下一轮都从原生入口进行基线复测。构建端用选定 PT 和目标设备核对 key。基线未命中则停止打包。普通候选未命中则跳过该项并记录原因。当前构建检查覆盖已验证的 grouped paged decode 路径。
 
-在 `output/` 外准备已提交、带清单的输入基线 `BASE`。已有包使用 [profiling 生成器](../../standalone-triton-op/scripts/render_profiling.py) 的 `prepare` 命令生成新工作区，保留已有源码提交和选定的 PT。原始回传留在输入目录供分析。每项优化在临时工作区编辑并导出 patch，轮次生成器用同一 `BASE` 生成 `baseline/` 及各候选。维护共用程序和模板时修改 `skills/` 下的源文件，再生成交付结果。 [交接清单](../../standalone-triton-op/references/profile-workspace.md)
+在新基线上优先独立重放上一轮其余达标候选。单项重放冲突时记录原因，继续生成其他候选。依据当前基线的派发、XCD 指标和编译产物设计新的单项 patch，可覆盖知识库之外的热点。对可比条件下已测出耗时改善不足 3% 的旧改动降低重试优先级，记录本轮构建或瓶颈变化带来的新依据。用 `build_round.py next` 出包，每轮使用更新的 `<输入标识>-<YYYYMMDDHHMMSS>.zip`。目录包含 `baseline/`、单项候选和 `run_round.py`，各候选共享原始 PT。显式 `mode: "tune"` 的候选按自身 `triton.Config` 列表 autotune。 [HCU Triton 优化技能](../../hcu-triton-optimization/SKILL.md)
 
-共享模板从 `tune_<stem>.py` 导入目标入口，warmup 用 `prof.py --bench` 调优并写 `perf_out/`。xprof 用同一 cache 普通回放，再由 xcu 将 `.perf` 导出为 CSV。基线保存一份原始 PT，各候选的 `inputs/<PT>.pt` 在设备上通过相对软链接指向 `baseline/inputs/` 中的同名文件。各方案校验共享 PT 的原始摘要，并分别记录 autotune 的 winner。将候选作为下一轮独立基线时，`prepare` 会复制原始 PT。 [单 PT profiling](../../standalone-triton-op/references/profiling.md)
+用户要求把同轮达标方案合并时，可为已有两个或更多达标原生候选的回传指定 `build_round.py next SOURCE SPEC OUTPUT --merge-eligible`。从实测最快的原提交出发，逐项追加其余候选的独立提交，并在轮次清单中记录对应的原提交、实测运行 ID 和集成提交。集成冲突时停止本次出包。集成包同时包含恢复最快单项源码的对照。用 `python3 run_round.py -p 3` 采集集成基线、单项对照和所有数值通过的候选。集成基线通过数值校验且所有同口径匹配行均无回退后，才用于后续晋级。集成失败时使用已独立验证的单项对照接续。
 
-在 HCU 上用 `unzip` 解压整个轮次 ZIP，保留 `baseline/` 和 `candidates/` 的相对位置。在轮次根目录执行 `python3 run_round.py`，先测基线 benchmark，再对 `full_opts` 跑 benchmark 和 profiling。加 `--all-candidates` 会依次测所有单项候选及 `full_opts`，基线始终只跑 benchmark。没有 `full_opts` 的轮次也用此选项。若需要单独采样某个方案，可进入相应目录运行 `bash prof.sh`。
+Decode 用户明确指定回传中独立测量的手动提交时，下一轮 spec 可用 `manual_baseline` 指定 `candidate` 和完整 `commit`，并提供匹配其输入与写回契约的 checker。构建核对手动提交与封存基线的父子关系、实际源码、固定配置、PT 摘要和可信连续页前提，在新包用提交里的文件重新封存。仍指向旧清单的独立计时作为观测写入日志，下一轮晋级使用重新绑定的同轮证据。支持读取 ZIP 与 `.tar.gz` 回传。
 
-加 `--hbm-bandwidth` 时，先按基线的设备可见性配置测一次连续读写流，再跑基线和候选。工作集至少为 512 MiB，并在运行时提供 L2 大小时扩到至少 4 倍 L2。读流每块附带一条校验和写入。轮次根目录的 `hbm_bandwidth_*.json` 分方向记录有效载荷 GB/s、GPU 计时中位数、字节数和设备信息。基线完成后用本轮实际设备和运行时核对并关联该报告。对账时分别查看流式参考与各方案 XCompute 的 HBM 实际事务字节数，先核对设备和计量口径。带宽测试失败时继续测各方案并汇总算子耗时。
+在 HCU 用 `unzip` 解压整轮，在根目录执行 `python3 run_round.py`。脚本先跑基线与所有候选的 benchmark 及随包数值校验，随后按 `-p` / `--profile-level` 使用同一轮运行缓存采样候选。基线只参与 benchmark 和校验。可加 `--hbm-bandwidth` 在算子前测 HBM。单项失败时继续其余方案。
 
-轮次脚本从本次 `perf_out/` 读取原始 `triton` 数值，按 `benchmark,case,triton,speedup` 四列打印并写入 `candidates/optimize_summary_<时间戳>.csv`。`case` 表示方案目录，`speedup` 是同一 workload 的基线耗时除以候选耗时。多行 benchmark 用稳定编号区分。清单指定 `same-round` 时，脚本把本轮基线 benchmark 的运行 ID 传给各候选。回传时先导入本轮基线，再导入候选。
+| 级别 | 采样范围 |
+|---|---|
+| `1`（默认） | 最快的达标候选，与回传晋级采用相同的判定和排序。 |
+| `2` | 所有数值校验通过且满足上述耗时门槛和可比条件的候选。 |
+| `3` | 所有 benchmark 成功且数值校验通过的候选，包括与基线不可比或性能未达标的候选。 |
 
-单个方案采样或校验失败时，其他方案继续运行。进度、错误和保存路径写到 stderr，失败行的耗时和加速比在终端显示 `-`、CSV 留空。基线失败时保留成功候选的原始耗时。`same-round` 缺少本轮基线运行 ID 时，相关候选只报告原始耗时。
+缺少数值校验通过且可比的基线时，级别 `1` 和 `2` 跳过候选采样。单项 profiling 失败单独记录，其完好的 benchmark 和数值校验仍可用于晋级和重放。若采样过程破坏了 benchmark 证据，则按无有效证据处理。
 
-写完汇总后，脚本在轮次根目录生成 `<轮次目录名>-return.tar.gz`，其中保留完整轮次目录和 PT 链接。回传该归档，解包时保留完整轮次。每次运行成功后原子更新同名回传包。汇总和归档均写出时，脚本退出码为 `0`，单个方案的失败仍以汇总中的空列标识。
+汇总 CSV 用 `git_commit` 和 `run_id` 绑定测量，`round-results.json` 保留基线、模式和证据路径。脚本输出 `<输入标识>-<时间戳>-return.zip`。回传可补充与本轮绑定的数值校验证据，设备采样选择只用当时已有的校验结果。下一轮晋级时，`优化日志.md` 记录入选源码提交、实际复测提交、对照提交、两次运行 ID 和各项耗时变化。 [单 PT profiling](../../standalone-triton-op/references/profiling.md)
+
+构建器为成功重放的候选登记提案别名，并绑定新基线清单、候选提交和 `carried_from` 原提交。对已交付且缺少登记的轮次，可用 `python LOG_TOOL record-replays LOG ROUND_DIR` 从封存的轮次描述和清单补登记。
 
 ### 登记回传
 
@@ -67,7 +59,7 @@ python LOG_TOOL show LOG
 
 先用 `profile-run.json` 绑定构建、建议、运行环境和实际配置，再填写报告。所用的独立 benchmark 日志也放在本轮目录中。记录确认过的时间单位，保留其他 summary 指标的原始单位及字段名。一个文件含多个 kernel 或 launch 时逐行关联；匹配不确定的条目只作为待查证据。CSV 或 IR 缺失时可报告已知信息及缺口。旧目录的来源未经绑定时，用分析条目记录定性观察，待按 [交接清单](../../standalone-triton-op/references/profile-workspace.md) 重跑后导入比较。
 
-先从方案的 `output/dispatch_summary.csv` 读取派发耗时，再用对应的 `<kernel_name>_metrics_xcd_<N>.csv` 做主诊断，结合 `.amdgcn` 和 `.ttgir` 解释瓶颈。存在 `summary.csv` 或 `thread_trace.csv` 时，用于补充吞吐、带宽或逐指令采样。旧回传也可分析嵌套 metrics 和 GUI 导出。 [XCompute profiling 材料](../../hcu-triton-optimization/references/xcompute-profiling.md)
+先从当前基线方案自身的 `output/dispatch_summary.csv` 读取派发耗时，再用对应的 `<kernel_name>_metrics_xcd_<N>.csv` 做主诊断，结合 `.amdgcn` 和 `.ttgir` 解释瓶颈。新基线上一轮是候选时，优先使用该候选被选中的同次采样。有 `summary.csv` 或 `thread_trace.csv` 时补充吞吐、带宽或逐指令采样。旧回传也可分析嵌套 metrics 和 GUI 导出。缺少当前采样时注明证据缺口。若构建、PT、生效配置、设备和运行栈均匹配，可引用历史采样作为上下文，保留原运行 ID 并标注待验证假设。 [XCompute profiling 材料](../../hcu-triton-optimization/references/xcompute-profiling.md)
 
 `report.json` 填写校验状态与设备证据。示例中的 `protocol` 和 `launch` 是同口径测量应保持稳定的标识。`row` 按 CSV 记录从 1 开始计数，含表头。`field` 使用原表头。改动 `num_warps` 等实验因子时，实际配置由设备回传留证，逻辑 launch 标识保持一致。
 
@@ -104,29 +96,25 @@ python LOG_TOOL show LOG
 
 日志编号前缀使用 `case_sha256` 的前 12 位。先散列算子源码，再散列按参数名排序的输入形状 JSON，将两个 32 字节摘要串接后再做 SHA-256。源码清单包括实际实现和分派所需模块，shape 数据只包含各张量的维度。序号按日志顺序追加。原始 PT 摘要用于运行校验和同一录制输入的比较。缺少 shape 的旧记录沿用已有编号。`show` 读取事件文件并输出结构化条目，复测时用对照运行关联并去重。
 
-## 生成独立候选
+## 构建下一轮
 
-在临时工作区为每条可实施建议制作一个相对 `BASE` 的 Git patch。将建议 ID、实际改动详情和 patch 路径登记到 `SPEC`，路径可相对 JSON 文件。`text` 将成为候选的 `优化详情：` 提交信息。多项优化须指定整合建议的 ID，生成器按列表顺序把单项提交合入 `full_opts/`。
+每条建议准备一份源码 patch。规格记录建议 ID、patch 相对路径和写入 Git 的改动说明。可选的 `checker` 指向自包含 Python 数值校验脚本。设备 runner 用方案目录作为工作目录，传入方案绝对路径和本轮运行记录。校验需要覆盖录制输入和受改动影响的边界，退出码 0 表示通过。选择独立 reference，校验原 PT 以及该改动影响的边界。
 
 ```json
 {
-  "comparison_run_id": "same-round",
+  "checker": "check_correctness.py",
   "candidates": [
-    {"name": "nonnegative-stride", "proposal_id": "CASE_ID/0002", "text": "说明实际改动。", "patch": "patches/nonnegative-stride.patch"},
-    {"name": "head-first", "proposal_id": "CASE_ID/0003", "text": "说明实际改动。", "patch": "patches/head-first.patch"}
-  ],
-  "combined_proposal_id": "CASE_ID/0004"
+    {"name": "nonnegative-stride", "proposal_id": "CASE_ID/0002", "text": "说明实际改动", "patch": "patches/nonnegative-stride.patch"},
+    {"name": "stage1-configs", "proposal_id": "CASE_ID/0003", "text": "比较目标 stage 1 配置", "patch": "patches/stage1-configs.patch", "mode": "tune"}
+  ]
 }
 ```
 
-原回传缺少运行 ID，或运行脚本已重新生成时，使用 `same-round`，让整轮脚本将复测绑定到新采样。已有可比回传且它对应同一基线清单时，可指定已导入的运行 ID。
-
 ```bash
-python skills/kernel-optimize/scripts/build_round.py BASE SPEC "output/optimization/OPERATOR"
+python skills/kernel-optimize/scripts/build_round.py inspect SOURCE
+python skills/kernel-optimize/scripts/build_round.py next SOURCE SPEC output/optimization/OPERATOR
 ```
 
-生成器验证 patch 只改清单文件，提交改动，更新候选清单，并从基线到候选 HEAD 导出 `changes.patch`。输入、采样输出和 benchmark 输出留在 Git 跟踪范围之外。根据生成器返回的候选清单和提交登记日志。
+源入口模块名无法从 `prof.py` 识别时，在规格中填 `tune_module` 和 `fixed_module`。手工校验可在本次方案的 `output/correctness.json` 填写 `status`（`passed` 或 `failed`）、`run_id`、`build_sha256`、`pt_sha256` 和 `evidence`。标识从同目录的 `profile-run.json` 读取，`evidence` 填本次校验输出的相对路径。把补齐证据的整个轮次目录交回分析。
 
-在候选根目录执行 `bash prof.sh` 和适用的正确性及独立 benchmark 命令。检查 `changes.patch` 中的改动与建议一致，通过 `git -C CANDIDATE rev-parse --short HEAD` 取得候选提交短 SHA，再用 `python LOG_TOOL append LOG --record change.json` 登记实际优化。回传后用新的运行 ID 更新可比证据。执行 `git revert` 后，用 `python WORKSPACE_TOOL package BASE FULL_OPTS` 刷新 diff 和清单，再复测或把该目录作为下一轮基线。后续轮次从所选的已提交实现出发并重新调优。
-
-生成器输出整个 `<输入标识>-<YYYYMMDDHHMMSS>/` 和同级的同名 ZIP。`baseline/` 和 `candidates/` 保留运行文件与 Git 历史，各候选附自身的 `changes.patch`。
+`changes.patch` 保留相对当轮基线的源码改动。用 CSV 的完整提交号查看对应测量，用 `round.json` 中的 `promotion` 和 `carried_from` 查入选及重放来源。

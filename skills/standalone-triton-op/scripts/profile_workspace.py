@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import math
 import os
 import pickle
+import re
 import shutil
 import stat
 import subprocess
@@ -22,6 +25,9 @@ RUN = "profile-run.json"
 PATCH = "changes.patch"
 SAME_ROUND = "same-round"
 COMPARISON_RUN_ENV = "KERNELFDE_COMPARISON_RUN_ID"
+CONFIG_DIRECTORY = "config"
+LEGACY_FIXED_CONFIG_DIRECTORY = "frozen_configs"
+CONFIG_EXPORT = re.compile(r"([a-zA-Z_]\w*)-device=([a-zA-Z0-9_]+)\.json", re.ASCII)
 GIT_EXCLUDES = (
     "/inputs/\n/output/\n/output_*.tar.gz\n/.output_*\n/profile-*.json\n/changes.patch\n"
     "/output_*/\n/perf_out/\n/perf_out_*/\n/.triton-cache.*/\n"
@@ -102,6 +108,90 @@ def _regular_file(root, relative):
     if not stat.S_ISREG(_reject_link(path).st_mode):
         raise ValueError(f"Expected a regular file: {path}")
     return path
+
+
+def fixed_config_directory(manifest):
+    if any(file["path"].startswith(f"{LEGACY_FIXED_CONFIG_DIRECTORY}/") for file in manifest["required_files"]):
+        return LEGACY_FIXED_CONFIG_DIRECTORY
+    name = manifest.get("fixed_config_dir")
+    if name is not None and name != CONFIG_DIRECTORY:
+        raise ValueError(f"Invalid copied configuration directory: {name!r}")
+    return name
+
+
+def snapshot_config_files(directory: Path) -> dict[str, bytes]:
+    """Copy the exported config JSON tree without interpreting or rewriting it."""
+    files = {}
+    stack = [_directory(directory)]
+    while stack:
+        for path in stack.pop().iterdir():
+            relative = path.relative_to(directory).as_posix()
+            _parts(relative)
+            mode = _reject_link(path).st_mode
+            if stat.S_ISDIR(mode):
+                stack.append(path)
+            elif stat.S_ISREG(mode) and path.suffix == ".json":
+                files[relative] = path.read_bytes()
+            else:
+                raise ValueError(f"Expected a configuration JSON export: {path}")
+    if not files:
+        raise ValueError(f"No configuration exports in {directory}")
+    return dict(sorted(files.items()))
+
+
+def _config_groups(document, path):
+    configs = document.get("config") if isinstance(document, dict) else None
+    if not isinstance(configs, dict) or not configs:
+        raise ValueError(f"Missing HCU config mapping: {path}")
+    name = Path(path).name
+    match = CONFIG_EXPORT.fullmatch(name)
+    if match is not None:
+        yield match.groups(), configs
+    elif name == "config.json":
+        for kernel, devices in configs.items():
+            if not isinstance(devices, dict) or not devices:
+                raise ValueError(f"Missing device configurations for {kernel} in {path}")
+            for device, entries in devices.items():
+                if not CONFIG_EXPORT.fullmatch(f"{kernel}-device={device}.json") or not isinstance(entries, dict) or not entries:
+                    raise ValueError(f"Invalid configuration for {kernel} on {device} in {path}")
+                yield (kernel, device), entries
+    else:
+        raise ValueError(f"Expected a kernel-device configuration export: {path}")
+
+
+def _validate_launch_options(configs, path):
+    for key, options in configs.items():
+        try:
+            parsed = ast.literal_eval(key)
+        except (SyntaxError, ValueError) as error:
+            raise ValueError(f"Invalid HCU configuration key: {key!r}") from error
+        if not isinstance(parsed, tuple) or str(parsed) != key:
+            raise ValueError(f"Expected a complete HCU tuple key: {key!r}")
+        if not isinstance(options, dict) or not options or any(
+            not name.isidentifier() or not (value is None or type(value) in (str, bool, int)
+                                            or type(value) is float and math.isfinite(value))
+            for name, value in options.items()
+        ):
+            raise ValueError(f"Expected scalar launch options for {path}: {key}")
+
+
+def read_frozen_configs(directory: Path) -> tuple[dict, str, dict[str, bytes]]:
+    """Validate exported winners for a round build and preserve their original paths and bytes."""
+    files = snapshot_config_files(directory)
+    groups, digests = {}, {}
+    for path, raw in files.items():
+        name = Path(path).name
+        if name.casefold() in digests:
+            raise ValueError(f"Duplicate kernel-device configuration export: {path}")
+        for identity, configs in _config_groups(json.loads(raw), path):
+            _validate_launch_options(configs, path)
+            group = groups.setdefault(identity, {})
+            if group.keys() & configs.keys():
+                raise ValueError(f"Duplicate launch key for {identity[0]} on {identity[1]}: {path}")
+            group.update(configs)
+        digests[name.casefold()] = [name, _sha256(raw)]
+    digest = _sha256(json.dumps(sorted(digests.values()), separators=(",", ":")).encode())
+    return groups, digest, files
 
 
 def _round_pt_link(relative):
@@ -430,13 +520,18 @@ def _git_baseline(root, manifest):
     return head
 
 
-def seal(root, *, operator, entry, pt, code, runtime, proposal=None, comparison_run=None, input_shapes=None):
+def seal(root, *, operator, entry, pt, code, runtime, proposal=None, comparison_run=None, input_shapes=None,
+         fixed_config_dir=None):
     """Record an explicit runtime inventory in a new workspace or legacy directory."""
     files = [{"path": path, "role": role} for role, names in (
         ("code", code), ("input_pt", [pt]), ("runtime", runtime)) for path in names]
     inventory = {"schema_version": SCHEMA_VERSION, "operator": operator, "entry": entry,
                  "pt_path": pt, "required_files": files, "proposal_id": proposal,
                  "comparison_run_id": comparison_run}
+    if fixed_config_dir is not None:
+        if fixed_config_dir != CONFIG_DIRECTORY:
+            raise ValueError(f"Invalid copied configuration directory: {fixed_config_dir!r}")
+        inventory["fixed_config_dir"] = fixed_config_dir
     if _exists(root / MANIFEST):
         raise FileExistsError(root / MANIFEST)
     detected_shapes = _recorded_shapes(_regular_file(root, pt))
@@ -784,6 +879,21 @@ def begin(root):
     return {"run_id": uuid.uuid4().hex, "manifest_sha256": manifest_sha}
 
 
+def resume(root, run_id, tuning_mode):
+    manifest, manifest_sha = _verified(root)
+    run = json.loads(_regular_file(root, f"output/{RUN}").read_bytes())
+    if not isinstance(run, dict) or any(run.get(key) != value for key, value in {
+        "run_id": run_id, "schema_version": SCHEMA_VERSION, "manifest_sha256": manifest_sha,
+        "build_sha256": manifest["build_sha256"], "pt_sha256": manifest["pt_sha256"],
+    }.items()):
+        raise ValueError("The cached benchmark does not match the current workspace and run ID")
+    environment = run.get("environment")
+    extra = environment.get("extra") if isinstance(environment, dict) else None
+    if not isinstance(extra, dict) or extra.get("tuning_mode") != tuning_mode:
+        raise ValueError("The cached benchmark does not match the generated profiling recipe")
+    return {"run_id": run_id, "manifest_sha256": manifest_sha}
+
+
 def _effective_configs(root):
     directory = root / "output" / "configs"
     if not _exists(directory):
@@ -800,7 +910,7 @@ def _effective_configs(root):
     return sorted(files, key=lambda file: file["path"])
 
 
-def finish(root, token, environment, *, comparison_run=None):
+def finish(root, token, environment, *, comparison_run=None, tuning_mode=None):
     manifest, manifest_sha = _verified(root)
     if not isinstance(token, dict) or token.get("manifest_sha256") != manifest_sha:
         raise ValueError("The worktree manifest changed after this run started")
@@ -809,6 +919,13 @@ def finish(root, token, environment, *, comparison_run=None):
         raise ValueError("Invalid profiling run ID")
     if not isinstance(environment, dict):
         raise ValueError("The environment metadata must be a JSON object")
+    if tuning_mode is not None:
+        if tuning_mode not in ("native", "tuned"):
+            raise ValueError("Invalid benchmark tuning mode")
+        extra = environment.get("extra", {})
+        if not isinstance(extra, dict):
+            raise ValueError("Extra environment metadata must be a JSON object")
+        environment = {**environment, "extra": {**extra, "tuning_mode": tuning_mode}}
     output = _directory(root / "output")
     record = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "manifest_sha256": manifest_sha,
               "environment": environment, "effective_configs": _effective_configs(root),
@@ -838,12 +955,16 @@ def main():
     seal_parser.add_argument("--proposal")
     seal_parser.add_argument("--comparison-run")
     seal_parser.add_argument("--input-shapes", type=Path)
-    for name in ("seal", "verify", "begin", "finish"):
+    for name in ("seal", "verify", "begin", "finish", "resume"):
         command = seal_parser if name == "seal" else commands.add_parser(name)
         command.add_argument("root", type=Path)
         if name == "finish":
             command.add_argument("--token", required=True)
             command.add_argument("--environment", type=Path, required=True)
+            command.add_argument("--tuning-mode", choices=("native", "tuned"))
+        if name == "resume":
+            command.add_argument("--run-id", required=True)
+            command.add_argument("--tuning-mode", required=True, choices=("native", "tuned"))
     clone_parser = commands.add_parser("clone", help="copy only required files into a candidate")
     clone_parser.add_argument("base", type=Path)
     clone_parser.add_argument("destination", type=Path)
@@ -876,9 +997,11 @@ def main():
             result = {"archive": str(archive_round(args.root, replace=args.replace))}
         elif args.command == "begin":
             result = begin(args.root)
+        elif args.command == "resume":
+            result = resume(args.root, args.run_id, args.tuning_mode)
         else:
             result = finish(args.root, json.loads(args.token), json.loads(args.environment.read_bytes()),
-                            comparison_run=os.environ.get(COMPARISON_RUN_ENV))
+                            comparison_run=os.environ.get(COMPARISON_RUN_ENV), tuning_mode=args.tuning_mode)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(result, sort_keys=True))

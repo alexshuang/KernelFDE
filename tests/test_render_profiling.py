@@ -64,8 +64,159 @@ class ProfilingTemplateTests(unittest.TestCase):
             self.assertNotIn(b"\r\n", shell)
             self.assertIn(b"export CASE_SETTING='two values'", shell)
             self.assertLess(shell.index(b"python prof.py --bench 2>&1 | tee output/warmup.log"),
-                            shell.index(b'--kernels "$trace_kernels" python prof.py 2>&1 | tee output/xprof.log'))
+                            shell.index(b'"${kernel_filter[@]}" python prof.py 2>&1 | tee "$profile_output/xprof.log"'))
             self.assertLess(shell.index(b'xcu stats -P "$trace"'), shell.rindex(b"finish_run"))
+
+    def test_profile_only_extends_successful_benchmark_without_overwriting_evidence(self):
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            git = shutil.which("git")
+            bash = Path(git).parent.parent / "bin/bash.exe" if git else None
+        if not bash or not Path(bash).is_file():
+            self.skipTest("Bash is not available")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def put(name, data):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data.encode("utf-8"))
+                return path
+
+            put("inputs/op-a1.pt", "selected PT")
+            put("tune_case.py", "op = None\n")
+            profiling.render(root, tune_module="tune_case", entry="op", full_capture=True)
+            shutil.copyfile(SCRIPTS / "profile_workspace.py", root / "profile_workspace.py")
+            shutil.copyfile(SCRIPTS / "profile_environment.py", root / "runtime_profile_environment.py")
+            put("profile_environment.py", """\
+import runpy
+import subprocess
+import sys
+
+from pathlib import Path
+
+def write_profile_environment(path):
+    path.write_text('{"device":{"name":"fake HCU"},"runtime":{"backend":"hip"}}')
+
+if __name__ == '__main__':
+    run = subprocess.run
+
+    def mock_opt_config_cli(command, *args, **kwargs):
+        assert command[0] == 'opt_config_cli'
+        return run([sys.executable, 'mock_opt_config_cli.py', *command[1:]], *args, **kwargs)
+
+    subprocess.run = mock_opt_config_cli
+    runpy.run_module('runtime_profile_environment', run_name='__main__')
+""")
+            put("mock_opt_config_cli.py", """\
+import json
+from pathlib import Path
+import sys
+
+assert sys.argv[1] == 'export'
+if sys.argv[2:] == ['--help']:
+    print('-f --device')
+else:
+    assert sys.argv[2:6] == ['-k', 'test_kernel', '-f', 'config,path']
+    assert sys.argv[8:] == ['--device', 'gfx938_cu72']
+    destination = Path(sys.argv[7]) / 'test_kernel-device=gfx938_cu72.json'
+    destination.write_text(json.dumps({'config': {'(1,)': {'num_warps': 1}}, 'path': {'(1,)': 'ir'}}))
+""")
+            put("tritonx.py", """\
+import os
+from pathlib import Path
+
+cache = Path(os.environ['TRITON_CACHE_DIR'])
+
+class Replay:
+    def replay_all(self):
+        assert os.environ['TRITON_HCUTUNE'] == '1'
+        assert cache.is_dir()
+
+    def benchmark(self, *, save_path):
+        assert not (cache / 'benchmarked').exists()
+        (cache / 'benchmarked').touch()
+        (Path(save_path) / 'time.csv').write_text('triton\\n5\\n')
+        winners = cache / 'configs/test_kernel/gfx938_cu72/run/config.json'
+        winners.parent.mkdir(parents=True)
+        winners.write_text('{}')
+        ir = cache / 'ir'
+        ir.mkdir()
+        (ir / 'test_kernel.amdgcn').write_text('AMDGCN')
+
+def replay_inputs(target):
+    return Replay()
+""")
+            put(profiling.COLLECTOR, "import sys\nassert sys.argv[1] == 'kernels'\nprint('test_kernel')\n")
+            workspace.seal(root, operator="op", entry="op", pt="inputs/op-a1.pt", code=["tune_case.py"],
+                           runtime=[*profiling.GENERATED[:2], *profiling.HELPERS[:2], profiling.COLLECTOR,
+                                    "runtime_profile_environment.py", "mock_opt_config_cli.py", "tritonx.py"])
+
+            scripts = {
+                "python": f'exec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n',
+                "opt_config_cli": "exit 1\n",
+                "xprof": '''[[ -f "$TRITON_CACHE_DIR/benchmarked" ]]
+[[ "$*" != *--kernels* && "${*: -2}" == 'python prof.py' ]]
+"${@: -2}"
+touch "${*: -3:1}/run.perf"
+''',
+                "xcu": '''result="$7/mock_results"
+mkdir -p "$result/dispatch_1_test_kernel/metrics"
+printf 'Dispatch id,Kernel,XCD,Duration [ms]\\n1,test_kernel,0,0.005\\n' > "$result/dispatch_summary.csv"
+printf 'Launch\\nWaves,,1\\n' > "$result/dispatch_1_test_kernel/metrics/xcd_0.csv"
+[[ -z "$MOCK_XCU_FAIL" ]]
+''',
+            }
+            for name, script in scripts.items():
+                put(f"tools/{name}", f"#!/usr/bin/env bash\nset -e\n{script}").chmod(0o755)
+
+            def invoke(*args, environment=None):
+                return subprocess.run([str(bash), "-c", 'export PATH="$PWD/tools:$PATH"; bash prof.sh "$@"', "run", *args],
+                                      cwd=root, capture_output=True, text=True, env=environment)
+
+            def benchmark():
+                launched = invoke("--benchmark")
+                self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+                metadata = json.loads((root / "output/profile-run.json").read_bytes())
+                self.assertEqual(metadata["environment"]["extra"], {"tuning_mode": "tuned"})
+                self.assertEqual(len(metadata["effective_configs"]), 1)
+                self.assertFalse((root / "output/test_kernel.amdgcn").exists())
+                self.assertFalse((root / "output/dispatch-coverage.json").exists())
+                self.assertTrue((root / f".triton-cache.{metadata['run_id']}/benchmarked").is_file())
+                return metadata["run_id"]
+
+            def evidence():
+                files = [*root.glob("output/**/*"), *root.glob("perf_out/**/*")]
+                return {path: path.read_bytes() for path in files if path.is_file()}
+
+            run_id = benchmark()
+            before = evidence()
+            captured = invoke("--profile-only", run_id)
+            self.assertEqual(captured.returncode, 0, captured.stdout + captured.stderr)
+            after = evidence()
+            self.assertEqual(before, {path: after[path] for path in before})
+            self.assertTrue((root / "output/test_kernel.amdgcn").is_file())
+            coverage = json.loads((root / "output/dispatch-coverage.json").read_bytes())
+            self.assertEqual(coverage["run_id"], run_id)
+            self.assertEqual(coverage["trace_paths"], ["output/run.perf"])
+            self.assertEqual(coverage["dispatch_summaries"], ["output/dispatch_summary.csv"])
+            self.assertFalse(list(root.glob(".triton-cache.*")))
+
+            run_id = benchmark()
+            before = evidence()
+            failed = invoke("--profile-only", run_id, environment={**os.environ, "MOCK_XCU_FAIL": "1"})
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("retained benchmark output", failed.stderr)
+            self.assertEqual(evidence(), before)
+            self.assertFalse(list(root.glob(".triton-cache.*")))
+
+            run_id = benchmark()
+            before = evidence()
+            removed = invoke("--discard-benchmark-cache", run_id)
+            self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+            self.assertEqual(evidence(), before)
+            self.assertFalse(list(root.glob(".triton-cache.*")))
 
     def test_prepare_upgrades_shared_runtime_without_mutating_candidate_history(self):
         with tempfile.TemporaryDirectory() as directory:

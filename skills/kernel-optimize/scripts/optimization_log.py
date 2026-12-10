@@ -31,6 +31,9 @@ EVENT_START = re.compile(
 )
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
+GIT_COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+REPLAY_CANDIDATE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+REPLAY_ALIAS = re.compile(r"[^/\\:\x00-\x1f]+-[0-9]{14}-reuse-[a-z0-9][a-z0-9_-]*")
 CSV_FILES = ("summary.csv", "details.csv", "thread_trace.csv")
 GUI_SUMMARY = "output/summary.csv"
 DISPATCH_SUMMARY = re.compile(r"output/dispatch_summary(?:_trace[0-9]+_result[0-9]+)?\.csv")
@@ -67,6 +70,12 @@ def _required_text(value: object, label: str) -> str:
 def _require_digest(value: object, label: str) -> str:
     if not isinstance(value, str) or not SHA256.fullmatch(value):
         raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+    return value
+
+
+def _require_commit(value: object, label: str) -> str:
+    if not isinstance(value, str) or not GIT_COMMIT.fullmatch(value):
+        raise ValueError(f"{label} must be a full Git commit ID")
     return value
 
 
@@ -126,6 +135,18 @@ def _validate_event(events: list[dict], event: dict) -> None:
     if event.get("id") != f"{_event_digest(event)[:12]}/{len(events) + 1:04d}":
         raise ValueError(f"Invalid journal event ID: {event.get('id')}")
     _check_identity(events, event)
+    if "replay" in event:
+        replay = _object(event["replay"], "replay suggestion")
+        alias = replay.get("alias")
+        if (event["type"] != "suggestion" or event.get("proposal_id") != event["id"]
+                or not isinstance(alias, str) or not REPLAY_ALIAS.fullmatch(alias)):
+            raise ValueError(f"Invalid replay suggestion alias: {alias}")
+        _require_digest(replay.get("baseline_manifest_sha256"), "replay baseline manifest SHA-256")
+        _require_digest(replay.get("candidate_build_sha256"), "replay candidate build SHA-256")
+        _require_commit(replay.get("candidate_commit"), "replay candidate commit")
+        _require_commit(replay.get("carried_from"), "replay carried commit")
+        if any(previous.get("replay", {}).get("alias") == alias for previous in events):
+            raise ValueError(f"Conflicting replay suggestion alias: {alias}")
 
 
 def _read_legacy(path: Path) -> tuple[list[dict], dict[str, str]]:
@@ -217,6 +238,21 @@ def _event_body(event: dict) -> str:
         if "parent" in event:
             sections.append(f"parent：{event['parent']}")
         sections.append(f"优化详情：{event['text']}")
+        if "promotion" in event:
+            promotion = event["promotion"]
+            decision = promotion["decision"]
+            sections.append(f"基线提交 `{promotion['baseline_commit']}` → 优化提交 `{promotion['proposal_commit']}`")
+            if promotion["git_commit"] != promotion["proposal_commit"]:
+                sections.append(f"设备实测提交 `{promotion['git_commit']}`")
+            rows = []
+            for row in decision["benchmark"]:
+                rows.append(f"- {_single_line(row['benchmark'])} #{row['occurrence']}  "
+                            f"{row['baseline']} {row['baseline_unit']} → {row['candidate']} {row['candidate_unit']} "
+                            f"（耗时变化 {float(row['latency_change_percent']):+.4g}%）")
+            sections.append("\n".join(rows))
+            evidence = f"{promotion['return']}/{promotion['summary_csv']}" if promotion.get("summary_csv") else promotion["return"]
+            sections.append(f"复测证据 `{_single_line(evidence)}`\n\n"
+                            f"基线运行 `{decision['comparison_run_id']}` → 入选运行 `{decision['run_id']}`")
         if "output" in event:
             sections.append(_output_line(event))
         return "\n\n".join(sections)
@@ -290,12 +326,98 @@ def _write_journal(log: Path, events: list[dict], legacy_sections: dict[str, str
     _atomic_text(log, "\n\n".join(sections) + "\n")
 
 
-def _write_event(log: Path, events: list[dict], legacy_sections: dict[str, str], event: dict) -> dict:
+def _number_event(events: list[dict], event: dict) -> dict:
     event = dict(event, id=f"{_event_digest(event)[:12]}/{len(events) + 1:04d}")
     if event["type"] == "suggestion":
         event["proposal_id"] = event["id"]
+    return event
+
+
+def _write_event(log: Path, events: list[dict], legacy_sections: dict[str, str], event: dict) -> dict:
+    event = _number_event(events, event)
     _write_journal(log, [*events, event], legacy_sections)
     return event
+
+
+def record_replay_suggestions(log: Path, root: Path) -> list[dict]:
+    """Register carried candidates from a built round before ingesting its returns."""
+    descriptor = _read_object(_artifact(root, "round.json"))
+    if type(descriptor.get("schema_version")) is not int or descriptor["schema_version"] != 1 or descriptor.get("phase") != "round":
+        raise ValueError("Replay suggestions require a built optimization round")
+    carried = _object(descriptor.get("carried_from", {}), "carried candidate commits")
+    if not carried:
+        return []
+    round_id = descriptor.get("round_id")
+    _required_text(round_id, "round ID")
+    candidates = descriptor.get("candidates")
+    if not isinstance(candidates, list):
+        raise ValueError("Replay suggestions require the round's candidate inventory")
+    commits = _object(descriptor.get("case_commits"), "round case commits")
+    baseline_commit = _require_commit(commits.get("baseline"), "baseline commit")
+    baseline_digest = _sha256(_artifact(root, "baseline/profile-manifest.json"))
+    baseline = load_verified(root / "baseline")
+    if baseline.get("git_commit") != baseline_commit or baseline.get("proposal_id") is not None:
+        raise ValueError("Replay suggestions require the round's sealed baseline")
+    identity = {key: baseline[key] for key in ("operator", "build_sha256", *CASE_KEYS) if key in baseline}
+    suggestions = []
+    for name, carried_commit in sorted(carried.items()):
+        if not REPLAY_CANDIDATE.fullmatch(name) or name not in candidates:
+            raise ValueError(f"Invalid carried candidate: {name}")
+        relative = f"candidates/{name}"
+        _artifact(root, f"{relative}/profile-manifest.json")
+        candidate = load_verified(root / relative)
+        alias = f"{round_id}-reuse-{name}"
+        candidate_commit = _require_commit(commits.get(name), "candidate commit")
+        _require_commit(carried_commit, "carried commit")
+        if (candidate.get("proposal_id") != alias or candidate.get("git_commit") != candidate_commit
+                or candidate.get("comparison_run_id") != SAME_ROUND
+                or candidate.get("parent_manifest_sha256") != baseline_digest
+                or candidate.get("parent_git_commit") != baseline_commit
+                or any(candidate.get(key) != baseline.get(key) for key in ("operator", "entry", "pt_sha256"))):
+            raise ValueError(f"Replay candidate does not match the round manifest: {name}")
+        suggestions.append(dict(identity, type="suggestion", text=f"复测 {name}，沿用上一轮提交 {carried_commit}。",
+                                replay={"alias": alias, "carried_from": carried_commit,
+                                        "baseline_manifest_sha256": baseline_digest,
+                                        "candidate_build_sha256": candidate["build_sha256"],
+                                        "candidate_commit": candidate_commit}))
+
+    with _journal_lock(log):
+        events, legacy_sections = _read_journal(log)
+        replays = {event["replay"]["alias"]: event for event in events if "replay" in event}
+        before_count = len(events)
+        registered = []
+        for suggestion in suggestions:
+            alias = suggestion["replay"]["alias"]
+            existing = replays.get(alias)
+            if existing is not None:
+                if existing != dict(suggestion, id=existing["id"], proposal_id=existing["id"]):
+                    raise ValueError(f"Conflicting replay suggestion alias: {alias}")
+                registered.append(existing)
+            else:
+                event = _number_event(events, suggestion)
+                _validate_event(events, event)
+                events.append(event)
+                registered.append(event)
+        if len(events) != before_count:
+            _write_journal(log, events, legacy_sections)
+        return registered
+
+
+def record_promotion(log: Path, manifest: dict, promotion: dict, detail: str) -> dict:
+    """Keep the exact measured transition with the optimization's original commit."""
+    event = {key: manifest[key] for key in ("operator", "build_sha256", *CASE_KEYS) if key in manifest}
+    decision = promotion["decision"]
+    if not decision.get("eligible") or not decision.get("benchmark") or not RUN_ID.fullmatch(decision["run_id"]):
+        raise ValueError("A promoted baseline requires a verified benchmark run")
+    event.update(type="change", text=_description(detail), promotion=promotion)
+    with _journal_lock(log):
+        events, legacy_sections = _read_journal(log)
+        _check_identity(events, event)
+        for previous in events:
+            existing = previous.get("promotion")
+            if existing is not None and existing["decision"]["run_id"] == decision["run_id"]:
+                return previous
+        return _write_event(log, events, legacy_sections, event)
 
 
 def migrate(log: Path) -> list[dict]:
@@ -344,7 +466,8 @@ def _adopt_case(event: dict, run: dict) -> None:
 def _proposal(events: list[dict], proposal_id: str | None) -> dict | None:
     if proposal_id is None:
         return None
-    proposal = next((event for event in events if event["type"] == "suggestion" and event["id"] == proposal_id), None)
+    proposal = next((event for event in events if event["type"] == "suggestion"
+                     and proposal_id in (event["id"], event.get("replay", {}).get("alias"))), None)
     if proposal is None:
         raise ValueError(f"Unknown suggestion event: {proposal_id}")
     return proposal
@@ -387,6 +510,8 @@ def append(log: Path, record: dict, summary: Path | None = None) -> dict:
         if kind == "change":
             if event.get("build_sha256") == proposal["build_sha256"]:
                 raise ValueError("An optimization entry requires changed operator source")
+            if "replay" in proposal and event.get("build_sha256") != proposal["replay"]["candidate_build_sha256"]:
+                raise ValueError("The change does not match its replay suggestion's candidate build")
             if "parent" not in event:
                 baseline = _find_run(events, proposal.get("comparison_run_id"))
                 event["parent"] = proposal.get("parent") or (baseline or proposal)["id"]
@@ -439,6 +564,7 @@ def _read_return(root: Path) -> tuple[dict, dict[str, str]]:
     if parent_sha256 is not None:
         _require_digest(parent_sha256, "parent_manifest_sha256")
     run["parent_manifest_sha256"] = parent_sha256
+    run["git_commit"] = manifest.get("git_commit")
     _object(run.get("environment"), "environment")
 
     paths = {"output/profile-run.json"}
@@ -721,10 +847,15 @@ def _incomparability(before: dict | None, event: dict, proposal: dict | None) ->
     parent_sha256 = event["parent_manifest_sha256"]
     if parent_sha256 is not None and parent_sha256 != before["manifest_sha256"]:
         return "comparison_manifest_mismatch"
-    if proposal is not None and before["proposal_id"] != proposal["id"]:
-        pinned_run = proposal.get("comparison_run_id")
-        if before["build_sha256"] != proposal["build_sha256"] or (pinned_run and before["run_id"] != pinned_run):
-            return "comparison_run_outside_suggestion"
+    if proposal is not None:
+        if "replay" in proposal:
+            if (before["build_sha256"] != proposal["build_sha256"]
+                    or before["manifest_sha256"] != proposal["replay"]["baseline_manifest_sha256"]):
+                return "comparison_run_outside_suggestion"
+        elif before["proposal_id"] != proposal["id"]:
+            pinned_run = proposal.get("comparison_run_id")
+            if before["build_sha256"] != proposal["build_sha256"] or (pinned_run and before["run_id"] != pinned_run):
+                return "comparison_run_outside_suggestion"
     if any(candidate["correctness"]["status"] != "passed" for candidate in (before, event)):
         return "correctness_not_passed"
     if before["entry"] != event["entry"] or before["pt_sha256"] != event["pt_sha256"]:
@@ -756,6 +887,12 @@ def ingest(log: Path, root: Path, report: dict) -> dict:
     with _journal_lock(log):
         events, legacy_sections = _read_journal(log)
         _check_identity(events, event)
+        proposal = _proposal(events, event["proposal_id"])
+        if proposal is not None and (replay := proposal.get("replay")) is not None:
+            if (event["proposal_id"] != replay["alias"] or run["git_commit"] != replay["candidate_commit"]
+                    or event["build_sha256"] != replay["candidate_build_sha256"]
+                    or event["parent_manifest_sha256"] != replay["baseline_manifest_sha256"]):
+                raise ValueError("The return does not match its registered replay suggestion")
         previous = _find_run(events, event["run_id"])
         if previous is not None:
             if previous["artifact_sha256"] != artifact_digest:
@@ -764,7 +901,6 @@ def ingest(log: Path, root: Path, report: dict) -> dict:
                 raise ValueError(f"A different report already uses run ID {event['run_id']}")
             _write_journal(log, events, legacy_sections)
             return previous
-        proposal = _proposal(events, event["proposal_id"])
         event["comparison"] = _compare(events, event, proposal)
         return _write_event(log, events, legacy_sections, event)
 
@@ -780,6 +916,9 @@ def main() -> int:
     ingest_parser.add_argument("log", type=Path)
     ingest_parser.add_argument("root", type=Path)
     ingest_parser.add_argument("--report", type=Path, required=True)
+    replay_parser = commands.add_parser("record-replays", help="register carried candidates from a built round")
+    replay_parser.add_argument("log", type=Path)
+    replay_parser.add_argument("root", type=Path)
     show_parser = commands.add_parser("show", help="read all numbered events as JSON")
     show_parser.add_argument("log", type=Path)
     migrate_parser = commands.add_parser("migrate", help="move legacy events into the sidecar and render Markdown")
@@ -790,6 +929,8 @@ def main() -> int:
             result = append(args.log, _read_object(args.record), args.summary)
         elif args.command == "ingest":
             result = ingest(args.log, args.root, _read_object(args.report))
+        elif args.command == "record-replays":
+            result = record_replay_suggestions(args.log, args.root)
         elif args.command == "migrate":
             result = migrate(args.log)
         else:
