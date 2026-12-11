@@ -232,6 +232,27 @@ def _output_line(event: dict) -> str:
     return f"输出：{_single_line(event['output'])}"
 
 
+def _literal_markdown(value: str) -> str:
+    return re.sub(r"([\\`*_{}\[\]()#!<>|~&])", r"\\\1", _single_line(value))
+
+
+def _native_option_changes(decision: dict) -> list[str]:
+    hits = decision.get("native_config_hits", {})
+    baseline = {(hit["kernel"], hit["key"]): hit["options"]
+                for hit in hits.get("baseline", []) if hit.get("options")}
+    rows = []
+    for hit in hits.get("candidate", []):
+        before = baseline.get((hit["kernel"], hit["key"]))
+        after = hit.get("options")
+        if before is None or after is None:
+            continue
+        changes = [f"{_literal_markdown(name)} {before.get(name, '缺省')} → {after.get(name, '缺省')}"
+                   for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)]
+        if changes:
+            rows.append(f"- {_literal_markdown(hit['kernel'])} {_literal_markdown(hit['key'])} · {', '.join(changes)}")
+    return rows
+
+
 def _event_body(event: dict) -> str:
     if event["type"] == "change":
         sections = []
@@ -241,9 +262,25 @@ def _event_body(event: dict) -> str:
         if "promotion" in event:
             promotion = event["promotion"]
             decision = promotion["decision"]
-            sections.append(f"基线提交 `{promotion['baseline_commit']}` → 优化提交 `{promotion['proposal_commit']}`")
+            origin = promotion.get("manual_origin")
+            commit_label = "本轮重放实测提交" if origin is not None else "优化提交"
+            sections.append(f"基线提交 `{promotion['baseline_commit']}` → {commit_label} `{promotion['proposal_commit']}`")
             if promotion["git_commit"] != promotion["proposal_commit"]:
                 sections.append(f"设备实测提交 `{promotion['git_commit']}`")
+            manual = promotion.get("manual", origin)
+            if manual is not None:
+                commits = []
+                for commit in manual["commits"]:
+                    message = commit["message"].strip()
+                    subject = message.splitlines()[0].strip() if message else "空提交说明"
+                    commits.append(f"- `{commit['sha']}` {_literal_markdown(subject)}")
+                heading = f"手动候选复制自 `{manual['source_commit']}`，随后提交如下。"
+                if origin is not None:
+                    heading = f"重放源为手动提交 `{origin['original_git_commit']}`。{heading}"
+                sections.append(heading + "\n\n" + "\n".join(commits))
+                option_changes = _native_option_changes(decision)
+                if option_changes:
+                    sections.append("实测配置改动\n\n" + "\n".join(option_changes))
             rows = []
             for row in decision["benchmark"]:
                 rows.append(f"- {_single_line(row['benchmark'])} #{row['occurrence']}  "
@@ -403,12 +440,59 @@ def record_replay_suggestions(log: Path, root: Path) -> list[dict]:
         return registered
 
 
-def record_promotion(log: Path, manifest: dict, promotion: dict, detail: str) -> dict:
+def _manual_history(value: object, head: str) -> dict:
+    manual = _object(value, "Manual candidate provenance")
+    _require_commit(manual.get("source_commit"), "manual candidate source commit")
+    commits = manual.get("commits")
+    if not isinstance(commits, list) or not commits:
+        raise ValueError("A manual candidate requires its ordered commit history")
+    for commit in commits:
+        _require_commit(_object(commit, "manual candidate commit").get("sha"), "manual candidate commit")
+        if not isinstance(commit.get("message"), str):
+            raise ValueError("A manual candidate commit requires its original message")
+    if commits[-1]["sha"] != head:
+        raise ValueError("The latest manual commit must match the recorded HEAD")
+    return manual
+
+
+def _manual_promotion_detail(manual: dict, *, replay: bool) -> str:
+    descriptions = []
+    baseline_label = "相对原轮次基线的净改动" if replay else "相对本轮基线的净改动"
+    for field, label in (("files_manual", "相对复制源的净改动"), ("files_inherited", "保留的继承改动"),
+                         ("files_total", baseline_label)):
+        paths = manual.get(field, [])
+        if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
+            raise ValueError(f"Invalid manual candidate file inventory: {field}")
+        if field == "files_total" and paths == manual.get("files_manual"):
+            continue
+        if paths:
+            descriptions.append(f"{label}涉及 {', '.join(map(_literal_markdown, paths))}。")
+        elif field == "files_manual" and field in manual:
+            descriptions.append("手动提交后的文件内容与复制源一致。")
+    if replay:
+        return "重放已验证的手动改动。" + ("原候选" + "".join(descriptions) if descriptions else "")
+    return "".join(descriptions) or "按手动候选最终提交记录本轮实测。"
+
+
+def record_promotion(log: Path, manifest: dict, promotion: dict, detail: str | None = None) -> dict:
     """Keep the exact measured transition with the optimization's original commit."""
     event = {key: manifest[key] for key in ("operator", "build_sha256", *CASE_KEYS) if key in manifest}
     decision = promotion["decision"]
     if not decision.get("eligible") or not decision.get("benchmark") or not RUN_ID.fullmatch(decision["run_id"]):
         raise ValueError("A promoted baseline requires a verified benchmark run")
+    replay = "manual_origin" in promotion
+    if replay or "manual" in promotion:
+        if promotion["git_commit"] != promotion["proposal_commit"]:
+            raise ValueError("The manual proposal must match the measured commit")
+        if replay:
+            origin = _object(promotion["manual_origin"], "Manual replay provenance")
+            head = _require_commit(origin.get("original_git_commit"), "original manual commit")
+            manual = _manual_history(origin, head)
+        else:
+            manual = _manual_history(promotion["manual"], promotion["git_commit"])
+        fallback = _manual_promotion_detail(manual, replay=replay)
+        if detail is None:
+            detail = fallback
     event.update(type="change", text=_description(detail), promotion=promotion)
     with _journal_lock(log):
         events, legacy_sections = _read_journal(log)
@@ -565,6 +649,10 @@ def _read_return(root: Path) -> tuple[dict, dict[str, str]]:
         _require_digest(parent_sha256, "parent_manifest_sha256")
     run["parent_manifest_sha256"] = parent_sha256
     run["git_commit"] = manifest.get("git_commit")
+    if "manual" in manifest:
+        if parent_sha256 is None or manifest.get("comparison_run_id") != SAME_ROUND:
+            raise ValueError("A manual candidate requires a manifest-bound same-round baseline")
+        run["manual"] = _manual_history(manifest["manual"], run["git_commit"])
     _object(run.get("environment"), "environment")
 
     paths = {"output/profile-run.json"}
@@ -808,7 +896,7 @@ def _record_durations(root: Path, event: dict) -> None:
 
 def _compare(events: list[dict], event: dict, proposal: dict | None) -> dict:
     before_id = event["comparison_run_id"]
-    if before_id is None and proposal is None:
+    if before_id is None and proposal is None and "manual" not in event:
         return {"status": "baseline", "metrics": []}
 
     before = _find_run(events, before_id)
@@ -878,6 +966,8 @@ def ingest(log: Path, root: Path, report: dict) -> dict:
         for key in (*PROVENANCE_KEYS, "run_id", "environment", "manifest_sha256", "parent_manifest_sha256")
     }
     event.update({key: run[key] for key in CASE_KEYS if run.get(key) is not None})
+    if "manual" in run:
+        event["manual"] = run["manual"]
     event.update(
         normalized, type="return", artifacts=artifacts, artifact_sha256=artifact_digest,
         report_sha256=report_digest, missing_csv=[name for name in CSV_FILES if f"output/{name}" not in artifacts],
@@ -887,7 +977,7 @@ def ingest(log: Path, root: Path, report: dict) -> dict:
     with _journal_lock(log):
         events, legacy_sections = _read_journal(log)
         _check_identity(events, event)
-        proposal = _proposal(events, event["proposal_id"])
+        proposal = None if "manual" in event else _proposal(events, event["proposal_id"])
         if proposal is not None and (replay := proposal.get("replay")) is not None:
             if (event["proposal_id"] != replay["alias"] or run["git_commit"] != replay["candidate_commit"]
                     or event["build_sha256"] != replay["candidate_build_sha256"]

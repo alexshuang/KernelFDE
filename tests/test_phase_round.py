@@ -200,6 +200,74 @@ class PhaseRoundTests(unittest.TestCase):
         self.assertIn("100 us → 92 us", log)
         self.assertIn(promotion["summary_csv"], log)
 
+    def test_manual_winner_and_replay_keep_committed_source_and_config(self):
+        self.write_spec(self.source, [("automatic", 2)])
+        build = build_next_round(self.source, self.spec, self.out, stamp="20261209110000")
+        root = Path(build["directory"])
+        baseline = root / "baseline"
+        automatic = root / "candidates/automatic"
+        winning = root / "candidates/manual-best"
+        replayed = root / "candidates/manual-other"
+        shutil.copytree(automatic, winning)
+        shutil.copytree(baseline, replayed)
+
+        origin = workspace._head(automatic)
+        config = f"config/{CONFIG_NAME}"
+        options = {"config": {"(1,)": {"num_warps": 8}}}
+        (winning / config).write_text(json.dumps(options), encoding="utf-8")
+        first = workspace._commit_sources(winning, [config], "Test eight warps\n\nKeep shape and input fixed.")
+        (winning / "trial.py").write_bytes(b"trial = 1\n")
+        trial = workspace._commit_sources(winning, ["trial.py"], "Try an extra dependency")
+        workspace._git(winning, "-c", "user.name=Kernel Profiling", "-c", "user.email=profiling@localhost",
+                       "revert", "--no-edit", trial)
+        head = workspace._head(winning)
+
+        extra = "config/extra-device=gfx938_cu72.json"
+        (replayed / extra).write_text(json.dumps(options), encoding="utf-8")
+        (replayed / "helper.py").write_bytes(b"READ_WIDTH = 4\n")
+        carried_head = workspace._commit_sources(replayed, [extra, "helper.py"], "Record alternative launch config")
+
+        with patch.object(run_round, "_manual_config_hits",
+                          side_effect=lambda case, module, device: self.config_hits(
+                              case, module=module, device=device, environment=[])):
+            returned, profiled = self.returned(build, {"baseline": 100, "automatic": 99,
+                                                        "manual-best": 82, "manual-other": 90})
+        self.assertEqual(profiled, ["manual-best"])
+        provenance = inspect_round(returned)["manual_winner"]
+        self.assertEqual((provenance["source_commit"], provenance["git_commit"]), (origin, head))
+        self.assertEqual([item["sha"] for item in provenance["commits"]], [first, trial, head])
+        self.assertEqual(provenance["files_manual"], [config])
+        self.assertEqual(provenance["files_inherited"], ["example.py"])
+        self.assertNotIn(b"trial.py", (winning / "changes.patch").read_bytes())
+
+        summary = "Use eight warps for this recorded workload and keep the inherited implementation."
+        self.spec.write_text(json.dumps({"candidates": [], "manual_promotion_summary": {
+            "git_commit": head, "text": summary,
+        }}), encoding="utf-8")
+        following = build_next_round(returned, self.spec, self.out, stamp="20261209120000")
+        new = Path(following["directory"])
+        self.assertEqual(following["promotion"]["git_commit"], head)
+        self.assertEqual(json.loads((new / "baseline" / config).read_bytes()), options)
+        self.assertIn(b"return 2", (new / "baseline/example.py").read_bytes())
+        replay = new / "candidates/manual-other"
+        self.assertEqual((replay / "helper.py").read_bytes(), b"READ_WIDTH = 4\n")
+        self.assertEqual(json.loads((replay / extra).read_bytes()), options)
+        self.assertEqual(json.loads((replay / config).read_bytes()), options)
+        plan = json.loads((new / "round.json").read_bytes())
+        self.assertEqual(plan["manual_replays"], {"manual-other": carried_head})
+        replay_manifest = workspace.load_verified(replay)
+        self.assertEqual(replay_manifest["manual_replay"], carried_head)
+        self.assertEqual(replay_manifest["manual_origin"]["commits"][0]["message"], "Record alternative launch config")
+        log = self.out / "优化日志.md"
+        self.assertIn(summary, log.read_text(encoding="utf-8"))
+        self.assertIn("Keep shape and input fixed.", log.with_suffix(".events.json").read_text(encoding="utf-8"))
+
+        replay_return, profiled = self.returned(following, {"baseline": 82, "manual-other": 75})
+        self.assertEqual(profiled, ["manual-other"])
+        replay_winner = inspect_round(replay_return)["manual_winner"]
+        self.assertEqual(replay_winner["git_commit"], replay_manifest["git_commit"])
+        self.assertEqual(replay_winner["manual_origin"]["original_git_commit"], carried_head)
+
     def test_native_round_filters_warmed_kernel_symbols(self):
         bash = shutil.which("bash")
         if os.name == "nt":

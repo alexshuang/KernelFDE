@@ -149,6 +149,92 @@ class ProfileWorkspaceTests(unittest.TestCase):
         self.assertEqual(edited["build_sha256"], base_manifest["build_sha256"])
         self.assertIn(b"num_warps", (self.candidate / workspace.PATCH).read_bytes())
 
+    def test_prepares_committed_manual_copy_from_existing_candidate(self):
+        round_root = self.root / "case-20261210101200"
+        baseline = round_root / "baseline"
+        shutil.copytree(self.base, baseline)
+        (baseline / "prof.py").write_bytes(b"from wrapper import run as target\n")
+        (baseline / "tune_wrapper.py").write_bytes(b"def run():\n    return 1\n")
+        self.options["code"].append("tune_wrapper.py")
+        base_manifest = workspace.seal(baseline, **self.options, fixed_config_dir="config")
+        base_head = workspace._head(baseline)
+        ai = round_root / "candidates" / "ai"
+        workspace.clone(baseline, ai, proposal="planned", comparison_run="same-round")
+        (ai / "wrapper.py").write_bytes(b"def run():\n    return 2\n")
+        ai_manifest = workspace.package(baseline, ai)
+        plan = {"phase": "round", "round_id": round_root.name, "candidates": ["ai"],
+                "fixed_module": "wrapper", "tune_module": "tune_wrapper",
+                "case_commits": {"baseline": base_head, "ai": ai_manifest["git_commit"]}}
+        (round_root / "round.json").write_bytes(workspace._json_bytes(plan))
+
+        manual = ai.with_name("hand-tuned")
+        shutil.copytree(ai, manual)
+        (manual / "prof.py").write_bytes(b"from tune_wrapper import run as target\n")
+        with self.assertRaisesRegex(ValueError, "Commit the manual candidate's changes"):
+            workspace.begin(manual)
+        self.assertEqual(json.loads((manual / workspace.MANIFEST).read_bytes()), ai_manifest)
+        (manual / "extra.py").write_bytes(b"VALUE = 3\n")
+        (manual / "config/fixed.json").write_bytes(b'{"num_warps":1}\n')
+        first = workspace._commit_sources(manual, ["prof.py", "extra.py"], "Switch to autotuned replay")
+        latest = workspace._commit_sources(manual, ["config/fixed.json"], "Tune configuration\n\nCase-specific notes")
+
+        run = workspace.begin(manual)
+        self.assertEqual(run["tuning_mode"], "tuned")
+        resealed = workspace.load_verified(manual)
+        self.assertEqual(resealed["git_commit"], latest)
+        self.assertEqual(resealed["manual"], {
+            "name": "hand-tuned", "source_commit": ai_manifest["git_commit"], "mode": "tune",
+            "commits": [{"sha": first, "message": "Switch to autotuned replay"},
+                        {"sha": latest, "message": "Tune configuration\n\nCase-specific notes"}],
+        })
+        roles = {file["path"]: file["role"] for file in resealed["required_files"]}
+        self.assertEqual(roles["extra.py"], "code")
+        self.assertEqual(roles["config/fixed.json"], "runtime")
+        changes = (manual / workspace.PATCH).read_bytes()
+        self.assertEqual(resealed["changes_patch_sha256"], hashlib.sha256(changes).hexdigest())
+        self.assertEqual(changes, workspace._git(
+            manual, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--src-prefix=a/", "--dst-prefix=b/", base_head, latest, "--").stdout)
+        self.assertEqual(workspace.prepare_manual(manual), resealed)
+        self.assertEqual(workspace.load_verified(ai), ai_manifest)
+        self.assertEqual(workspace.load_verified(baseline), base_manifest)
+
+        (manual / "output").mkdir()
+        workspace.finish(manual, run, {"device": "mock"})
+        self.assertEqual(workspace.resume(manual, run["run_id"], "native"), run)
+        (manual / "extra.py").write_bytes(b"VALUE = 4\n")
+        workspace._commit_sources(manual, ["extra.py"], "Refine manual variant")
+        self.assertNotEqual(workspace.begin(manual)["manifest_sha256"], run["manifest_sha256"])
+        with self.assertRaisesRegex(ValueError, "cached benchmark does not match"):
+            workspace.resume(manual, run["run_id"], "native")
+
+    def test_manual_copy_rejects_different_pt_and_leaves_generated_workspaces_strict(self):
+        round_root = self.root / "case-20261210101300"
+        baseline = round_root / "baseline"
+        shutil.copytree(self.base, baseline)
+        (baseline / "prof.py").write_bytes(b"from wrapper import run as target\n")
+        base_manifest = workspace.seal(baseline, **self.options, fixed_config_dir="config")
+        base_head = workspace._head(baseline)
+        candidate = round_root / "candidates" / "manual"
+        shutil.copytree(baseline, candidate)
+        plan = {"phase": "round", "round_id": round_root.name, "candidates": [], "fixed_module": "wrapper",
+                "tune_module": "tune_wrapper", "case_commits": {"baseline": base_head}}
+        (round_root / "round.json").write_bytes(workspace._json_bytes(plan))
+        (candidate / "wrapper.py").write_bytes(b"GRID = (4, 8)\n")
+        workspace._commit_sources(candidate, ["wrapper.py"], "Manual grid")
+        (candidate / "inputs/case.pt").write_bytes(b"different PT")
+        with self.assertRaisesRegex(ValueError, "Candidate PT differs"):
+            workspace.prepare_manual(candidate)
+        self.assertEqual(workspace.load_verified(baseline), base_manifest)
+        self.assertFalse((candidate / workspace.PATCH).exists())
+        (candidate / "inputs/case.pt").write_bytes(self.files["inputs/case.pt"])
+        self.assertEqual(workspace.prepare_manual(candidate)["manual"]["mode"], "native")
+
+        (baseline / "wrapper.py").write_bytes(b"GRID = (4, 8)\n")
+        workspace._commit_sources(baseline, ["wrapper.py"], "Edit original baseline")
+        with self.assertRaisesRegex(ValueError, "Required file SHA-256 mismatch"):
+            workspace.begin(baseline)
+
     def test_package_commits_the_detailed_message_and_retry_keeps_the_commit(self):
         self.clone()
         (self.candidate / "wrapper.py").write_bytes(b"GRID = (8, 2)\n")

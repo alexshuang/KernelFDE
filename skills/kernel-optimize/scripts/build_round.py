@@ -58,6 +58,7 @@ class Candidate:
     patch: Path
     mode: str = "native"
     prior_commit: str | None = None
+    manual_origin: dict | None = None
 
 
 def _text(record: dict, key: str) -> str:
@@ -154,6 +155,33 @@ def _apply_candidate(baseline, candidate, plan, comparison, allowed):
         workspace._git(candidate, "apply", "--", str(plan.patch))
     message = plan.detail if plan.detail.startswith("优化详情：") else f"优化详情：{plan.detail}"
     return workspace.package(baseline, candidate, message=message)
+
+
+def _commit_diff(source: Path, start: str, end: str) -> bytes:
+    return workspace._git(source, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+                          "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", start, end, "--").stdout
+
+
+def _apply_manual_replay(baseline, case, plan, comparison, modules):
+    manifest = workspace.clone(baseline, case, proposal=plan.proposal, comparison_run=comparison, shared_input=True)
+    workspace._git(case, "apply", "--3way", "--index", "--", str(plan.patch))
+    if not workspace._git(case, "diff", "--cached", "--name-only", "-z").stdout:
+        raise ValueError("The new baseline already contains the replayed changes")
+    workspace._git(case, "-c", "user.name=Kernel Profiling", "-c", "user.email=profiling@localhost",
+                   "-c", "i18n.commitEncoding=UTF-8", "commit", "--quiet", "--cleanup=verbatim", "--file=-",
+                   stdin=plan.detail.encode("utf-8"))
+    head = workspace._head(case)
+    files = workspace._manual_inventory(case, manifest, head)
+    manifest["required_files"] = [*files, {"path": manifest["pt_path"], "role": "input_pt"}]
+    if workspace._manual_mode(case, modules, manifest["entry"]) != plan.mode:
+        raise ValueError("Replaying the manual changes changed the profiling entry mode")
+    patch = _commit_diff(case, manifest["parent_git_commit"], head)
+    manifest.update(git_commit=head, manual_replay=plan.prior_commit, manual_replay_mode=plan.mode,
+                    changes_patch_sha256=workspace._sha256(patch), manual_origin=plan.manual_origin)
+    manifest = workspace._materialize(case, manifest)
+    workspace.check_build_collision(workspace.load_verified(baseline), manifest)
+    workspace._write(case / workspace.PATCH, patch)
+    return _record_manifest(case, manifest)
 
 
 def _write_readme(root: Path, operator: str, candidates: dict) -> None:
@@ -354,6 +382,7 @@ def _phase_delivery(parent: Path, name: str):
 def _write_phase(root: Path, descriptor: dict, checker: Path | None) -> None:
     for file in ("run_round.py", "hbm_bandwidth.py"):
         shutil.copyfile(SCRIPTS / file, root / file)
+    shutil.copyfile(SCRIPTS / "check_config_hits.py", root / "manual_config_hits.py")
     if checker is not None:
         shutil.copyfile(checker, root / "correctness_check.py")
         descriptor["checker"] = ["python", "correctness_check.py"]
@@ -384,6 +413,9 @@ def _write_phase(root: Path, descriptor: dict, checker: Path | None) -> None:
               "- `-p 1`（默认）采样耗时下降超过 3% 的第一名。",
               "- `-p 2` 采样所有耗时下降超过 3% 的候选。",
               "- `-p 3` 采样所有通过数值校验的候选。", ""]
+    lines += ["手动调优时用 `cp -a baseline candidates/my-opt`，也可以复制已有候选。",
+              "在副本中修改代码或 `config/` 并提交。运行 `bash prof.sh` 可单独采样，",
+              "回到轮次根目录运行 `python3 run_round.py` 会按最新提交登记并复测。", ""]
     (root / "README.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
 
@@ -412,6 +444,21 @@ def _returned_seed(ranked: list[str], results: dict) -> tuple[str | None, list[s
     if integration is not None and integration["status"] != "confirmed":
         return (integration["control"] if integration.get("control_usable") else None), []
     return (ranked[0] if ranked else "baseline"), ranked[1:]
+
+
+def _manual_evidence(source: Path, descriptor: dict, name: str) -> dict:
+    manual = descriptor["manual_candidates"][name]
+    baseline_commit = descriptor["case_commits"]["baseline"]
+    head = descriptor["case_commits"][name]
+    copied = manual["source_commit"]
+
+    def paths(start: str, end: str) -> set[str]:
+        return workspace._git_paths(source, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", start, end, "--") - {".gitignore"}
+
+    total = paths(baseline_commit, head)
+    edited = paths(copied, head)
+    return {**manual, "files_total": sorted(total), "files_manual": sorted(edited),
+            "files_inherited": sorted((paths(baseline_commit, copied) & total) - edited)}
 
 
 def _trusted_decode_pt(path: Path) -> dict:
@@ -531,6 +578,13 @@ def inspect_round(source: Path) -> dict:
         report = {"kind": kind, "round_id": descriptor["round_id"],
                   "baseline": f"candidates/{seed}" if seed not in (None, "baseline") else seed,
                   "carryover": carried, "decisions": decisions}
+        if seed in descriptor.get("manual_candidates", {}) or seed in descriptor.get("manual_replays", {}):
+            candidate = root / "candidates" / seed
+            parent = descriptor["case_commits"]["baseline"]
+            manifest, head = _verified_proposal(candidate, seed, descriptor, parent, workspace._verified(root / "baseline")[1])
+            provenance = (_manual_evidence(candidate, descriptor, seed) if "manual" in manifest
+                          else {"manual_origin": manifest["manual_origin"]})
+            report["manual_winner"] = {**provenance, "baseline_commit": parent, "git_commit": head}
         if "integration_validation" in results:
             report["integration_validation"] = results["integration_validation"]
         return report
@@ -555,16 +609,20 @@ def _carried_candidates(incoming, previous, ranked, plans, round_id, scratch):
     names = {plan.name for plan in plans}
     for original in ranked:
         case = incoming / "candidates" / original
-        _, proposal = _verified_proposal(case, original, previous, base_head, parent_digest)
+        manifest, proposal = _verified_proposal(case, original, previous, base_head, parent_digest)
         name = original
         while name in names:
             name = f"reuse-{name}"
         names.add(name)
         patch = scratch / f"reuse-{name}.patch"
-        patch.write_bytes(workspace._git(case, "diff", "--binary", "--full-index", "--no-ext-diff",
-                                        "--no-textconv", base_head, proposal, "--").stdout)
-        detail = workspace._git(case, "show", "-s", "--format=%B", "--encoding=UTF-8", proposal).stdout.decode().strip()
-        yield Candidate(name, f"{round_id}-reuse-{name}", detail, patch, previous["case_modes"][original], proposal)
+        origin = manifest.get("manual_origin")
+        if "manual" in manifest:
+            origin = {**_manual_evidence(case, previous, original), "original_git_commit": proposal,
+                      "original_baseline_commit": base_head, "original_round": previous["round_id"]}
+        patch.write_bytes(_commit_diff(case, base_head, proposal))
+        detail = (f"重放手动候选 {original} 的完整改动（原提交 {proposal[:12]}）" if origin is not None else
+                  workspace._git(case, "show", "-s", "--format=%B", "--encoding=UTF-8", proposal).stdout.decode().strip())
+        yield Candidate(name, f"{round_id}-reuse-{name}", detail, patch, previous["case_modes"][original], proposal, origin)
 
 
 def _build_integrated_baseline(incoming, previous, ranked, decisions, seed, baseline, round_id, scratch):
@@ -619,6 +677,13 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
     comparison, plans, _ = _read_spec(spec, phase1=True, allow_empty=True)
     settings = _read_object(spec)
     manual_selection = settings.get("manual_baseline")
+    manual_summary = settings.get("manual_promotion_summary")
+    if manual_summary is not None:
+        from optimization_log import _description
+
+        if not isinstance(manual_summary, dict) or manual_summary.keys() != {"git_commit", "text"}:
+            raise ValueError("manual_promotion_summary requires git_commit and text")
+        _description(manual_summary["text"])
     if manual_selection is not None and (
         not isinstance(manual_selection, dict) or manual_selection.keys() != {"candidate", "commit"}
         or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", str(manual_selection["candidate"]))
@@ -659,9 +724,10 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
                 raise ValueError(f"Integrated return has no usable control baseline: {measurements['integration_validation']}")
             base = incoming / "baseline" if winner == "baseline" else incoming / "candidates" / winner
             native_seed = previous["case_modes"][winner] == "native"
+            winner_manifest = None
             if winner != "baseline":
-                _verified_proposal(base, winner, previous, previous["case_commits"]["baseline"],
-                                   workspace._verified(incoming / "baseline")[1])
+                winner_manifest, _ = _verified_proposal(base, winner, previous, previous["case_commits"]["baseline"],
+                                                       workspace._verified(incoming / "baseline")[1])
             if ranked and winner == ranked[0]:
                 promotion = {
                     "round_id": previous["round_id"], "candidate": winner,
@@ -672,9 +738,19 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
                     "summary_sha256": measurements.get("summary_sha256"),
                     "decision": decisions[winner],
                 }
+                if winner in previous.get("manual_candidates", {}):
+                    promotion["manual"] = _manual_evidence(base, previous, winner)
+                elif winner_manifest and "manual_origin" in winner_manifest:
+                    promotion["manual_origin"] = winner_manifest["manual_origin"]
+        if manual_summary is not None and (promotion is None or not {"manual", "manual_origin"} & promotion.keys()
+                                           or manual_summary["git_commit"] != promotion["git_commit"]):
+            raise ValueError("The manual promotion summary must identify the measured winning HEAD")
         if merge_eligible:
             if promotion is None or len(ranked) < 2 or any(previous["case_modes"][name] != "native" for name in ranked):
                 raise ValueError("--merge-eligible requires at least two eligible native candidates from a verified return")
+            if any(name in previous.get("manual_candidates", {}) or name in previous.get("manual_replays", {})
+                   for name in ranked):
+                raise ValueError("Use the standard rolling workflow to promote and replay manual candidates")
             carried = []
         if kind == "final":
             from run_round import final_decision
@@ -722,11 +798,15 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
             if {plan.proposal for plan in prior} & {plan.proposal for plan in plans}:
                 raise ValueError("A replay suggestion alias conflicts with a new proposal ID")
             all_plans = [control, *plans] if control is not None else [*prior, *plans]
+            modules = {"fixed_module": native, "tune_module": tune}
             for plan in all_plans:
                 case = staged / "candidates" / plan.name
                 scope = {tune.replace(".", "/") + ".py"} if plan.mode == "tune" else allowed
                 try:
-                    candidate = _apply_candidate(baseline, case, plan, comparison, scope)
+                    if plan.manual_origin is not None:
+                        candidate = _apply_manual_replay(baseline, case, plan, comparison, modules)
+                    else:
+                        candidate = _apply_candidate(baseline, case, plan, comparison, scope)
                 except ValueError as error:
                     if plan.prior_commit is None:
                         raise
@@ -737,8 +817,9 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
                     continue
                 proposal_commit = candidate["git_commit"]
                 if plan.mode == "tune":
-                    with workspace._stage_candidate(staged.parent) as scratch:
-                        candidate = _tune_recipe(case, candidate, tune, exports, scratch)
+                    if plan.manual_origin is None:
+                        with workspace._stage_candidate(staged.parent) as scratch:
+                            candidate = _tune_recipe(case, candidate, tune, exports, scratch)
                 else:
                     try:
                         hits = check_config_hits(case, module=native, device=device, environment=exports)
@@ -769,6 +850,10 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
                 "proposal_commits": {case: item["commits"][0] for case, item in results.items()},
             }
             descriptor["carried_from"] = {plan.name: plan.prior_commit for plan in prior if plan.name in results}
+            manual_replays = {plan.name: plan.prior_commit for plan in prior
+                              if plan.manual_origin is not None and plan.name in results}
+            if manual_replays:
+                descriptor["manual_replays"] = manual_replays
             variants = {case: variant for case, variant in profile_variants.items() if case in results}
             if variants:
                 descriptor["profile_variants"] = variants
@@ -785,8 +870,11 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
             from optimization_log import record_promotion, record_replay_suggestions
             log = output_parent / "优化日志.md"
             if promotion is not None:
-                detail = workspace._git(base, "show", "-s", "--format=%B", "--encoding=UTF-8",
-                                        promotion["proposal_commit"]).stdout.decode().strip()
+                if {"manual", "manual_origin"} & promotion.keys():
+                    detail = manual_summary["text"] if manual_summary is not None else None
+                else:
+                    detail = workspace._git(base, "show", "-s", "--format=%B", "--encoding=UTF-8",
+                                            promotion["proposal_commit"]).stdout.decode().strip()
                 record_promotion(log, manifest, promotion, detail)
             if descriptor["carried_from"]:
                 record_replay_suggestions(log, output_parent / name)
@@ -803,11 +891,30 @@ def _verified_proposal(source, name, descriptor, base_head, parent_digest):
     if (not measured or not isinstance(proposal, str) or not re.fullmatch(r"[a-f0-9]{40,64}", proposal)
             or manifest.get("parent_manifest_sha256") != parent_digest
             or manifest.get("parent_git_commit") != base_head or manifest.get("git_commit") != measured
-            or descriptor["case_commits"].get(name) != measured
-            or workspace._git(source, "rev-list", "--parents", "-n", "1", proposal).stdout.decode().split()
-            != [proposal, base_head]):
+            or descriptor["case_commits"].get(name) != measured):
         raise ValueError(f"Candidate {name} does not match the measured proposal from this baseline")
     workspace._git_baseline(source, manifest)
+    manual = descriptor.get("manual_candidates", {}).get(name)
+    replay = descriptor.get("manual_replays", {}).get(name)
+    if manual is not None or replay is not None:
+        mode = workspace._manual_mode(source, descriptor, manifest["entry"])
+        if measured != proposal or mode != descriptor["case_modes"][name]:
+            raise ValueError(f"Manual candidate {name} does not match the measured commit and mode")
+        history = list(workspace._linear_commits(source, base_head, measured))
+        if manual is not None:
+            origin = manual["source_commit"]
+            if (manifest.get("manual") != manual or origin not in {base_head, *(sha for _, sha in history)}
+                    or manual["commits"] != workspace._manual_commits(source, origin, measured)):
+                raise ValueError(f"Manual candidate {name} does not match its committed history")
+        elif (manifest.get("manual_replay") != replay or manifest.get("manual_replay_mode") != mode
+              or not isinstance(manifest.get("manual_origin"), dict) or history != [(base_head, measured)]):
+            raise ValueError(f"Manual replay {name} does not match its committed patch")
+        patch_digest = workspace._file_sha256(workspace._regular_file(source, workspace.PATCH))
+        if patch_digest != manifest.get("changes_patch_sha256"):
+            raise ValueError(f"Manual candidate {name} changes.patch differs from its sealed manifest")
+        return manifest, proposal
+    if workspace._git(source, "rev-list", "--parents", "-n", "1", proposal).stdout.decode().split() != [proposal, base_head]:
+        raise ValueError(f"Candidate {name} does not match the measured proposal from this baseline")
     if descriptor["case_modes"][name] == "tune":
         parents = workspace._git(source, "rev-list", "--parents", "-n", "1", measured).stdout.decode().split()
         recipe = workspace._git_paths(source, "diff", "--no-renames", "--name-only", "-z", proposal, measured, "--")

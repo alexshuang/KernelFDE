@@ -91,7 +91,8 @@ class PhasedRoundTests(unittest.TestCase):
         self.baseline = self.candidates / "baseline"
         self.make_candidates(*names, **options)
         descriptor = self.candidates / "round.json"
-        write_json(descriptor, dict(json.loads(descriptor.read_bytes()), phase="round"))
+        write_json(descriptor, dict(json.loads(descriptor.read_bytes()), phase="round", fixed_module="op",
+                                    proposal_commits={name: sha(name.encode())[:40] for name in names}))
 
     def simulate(self, root, options, *, cli=False, profile_level=None, profile_option="-p", profile_failures=()):
         calls = []
@@ -124,7 +125,8 @@ class PhasedRoundTests(unittest.TestCase):
                 status = options[cwd.name][3]
                 stdout.write(f"reference check {status}\n")
                 return subprocess.CompletedProcess(command, 0 if status == "passed" else 1)
-            mode = (descriptor.get("case_modes") or {}).get(cwd.name, "native")
+            modes = json.loads((root / "round.json").read_bytes()).get("case_modes", {})
+            mode = modes.get(cwd.name, "native")
             run_id = sha(cwd.name.encode())[32:]
             timings, count, coverage, correctness = options[cwd.name]
             if staged and command[2] in ("--profile-only", "--discard-benchmark-cache"):
@@ -365,6 +367,84 @@ class PhasedRoundTests(unittest.TestCase):
         self.assertTrue(decisions["fastest"]["eligible"])
         self.assertEqual(decisions["fastest"]["profiling"]["status"], "invalid")
         self.assertFalse(decisions["unchecked-config"]["eligible"])
+
+    def test_manual_candidates_are_registered_measured_and_archived(self):
+        self.make_benchmark_round("generated")
+        candidates = self.candidates / "candidates"
+        parent_manifest = sha((self.baseline / "profile-manifest.json").read_bytes())
+        prepared = {}
+        for name, mode in (("manual-native", "native"), ("manual-tune", "tune"), ("manual-unverified", "native")):
+            case = candidates / name
+            self.create_case(case, pinned=True, parent_manifest=parent_manifest, comparison_run="same-round")
+            manifest_path = case / "profile-manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            manifest["manual"] = {
+                "name": name, "mode": mode, "source_commit": sha(b"generated")[:40],
+                "commits": [{"sha": manifest["git_commit"], "message": "Manual optimization"}],
+            }
+            if mode == "native":
+                manifest["required_files"][0]["sha256"] = write_json(
+                    case / "config" / CONFIG_NAME, {"config": {CONFIG_KEY: dict(CONFIG, BLOCK_N=32)}},
+                )
+            else:
+                (case / "config" / CONFIG_NAME).unlink()
+                manifest["required_files"] = []
+            write_json(manifest_path, manifest)
+            prepared[name] = manifest
+        rejected = candidates / "uncommitted"
+        rejected.mkdir()
+        (rejected / "ref.lock").touch()
+        for case in (self.baseline, candidates / "generated", *(candidates / name for name in prepared)):
+            (case / "inputs").mkdir()
+            (case / "inputs/record.pt").write_bytes(self.pt)
+
+        def prepare(root, case):
+            self.assertEqual(root, self.candidates)
+            if case == rejected:
+                raise ValueError("Commit your changes")
+            return prepared[case.name]
+
+        native_path = f"config/{CONFIG_NAME}"
+        hit = {"kernel": "k", "key": CONFIG_KEY, "path": native_path, "options": dict(CONFIG, BLOCK_N=32),
+               "sha256": prepared["manual-native"]["required_files"][0]["sha256"]}
+
+        def config_witness(case, module, device):
+            self.assertEqual((module, device), ("op", DEVICE))
+            if case.name == "manual-unverified":
+                raise ValueError("Missing native configuration witness")
+            self.assertEqual(case.name, "manual-native")
+            return [hit]
+
+        with (patch.object(run_round, "_prepare_manual_candidate", side_effect=prepare) as manual_prepare,
+              patch.object(run_round, "_manual_config_hits", side_effect=config_witness)):
+            calls = self.simulate(self.candidates, {
+                "baseline": ([100], 2, "all", "passed"), "generated": ([95], 2, "all", "passed"),
+                "manual-native": ([80], 2, "all", "passed"), "manual-tune": ([85], 2, "all", "passed"),
+                "manual-unverified": ([70], 2, "all", "passed"),
+            }, cli=True)
+        self.assertEqual(manual_prepare.call_count, 4)
+        self.assertEqual(calls[:5], [
+            "benchmark:baseline", "benchmark:generated", "benchmark:manual-native", "benchmark:manual-tune",
+            "benchmark:manual-unverified",
+        ])
+        self.assertEqual([call for call in calls if call.startswith("profile:")], ["profile:manual-native"])
+        plan, results, decisions = run_round.read_candidate_results(self.candidates)
+        for name in prepared:
+            self.assertEqual(plan["manual_candidates"][name], prepared[name]["manual"])
+            self.assertEqual(plan["proposal_commits"][name], prepared[name]["git_commit"])
+            self.assertEqual(results["cases"][name]["git_commit"], prepared[name]["git_commit"])
+        self.assertEqual(run_round.rank_candidates(decisions), ["manual-native", "manual-tune", "generated"])
+        self.assertEqual(decisions["manual-native"]["config_inventory"]["candidate"][native_path], hit["sha256"])
+        self.assertEqual(decisions["manual-native"]["native_config_hits"]["candidate"], [hit])
+        with (self.candidates / results["summary_csv"]).open(encoding="utf-8", newline="") as stream:
+            rows = {row["case"]: row for row in csv.DictReader(stream)}
+        self.assertEqual(rows["manual-unverified"]["triton"], "70")
+        self.assertEqual(rows["manual-unverified"]["speedup"], "")
+        with zipfile.ZipFile(self.candidates / f"{ROUND_ID}-return.zip") as archive:
+            members = archive.namelist()
+            for name in prepared:
+                self.assertIn(f"{ROUND_ID}/candidates/{name}/profile-manifest.json", members)
+            self.assertFalse(any("/uncommitted/" in member for member in members))
 
     def mark_integrated_round(self):
         descriptor = self.candidates / run_round.ROUND

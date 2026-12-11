@@ -83,6 +83,102 @@ class JournalTests(unittest.TestCase):
         })
         return root, baseline, suggestion
 
+    def manual_promotion(self):
+        baseline, source, first, latest = (digest(name)[:40] for name in ("baseline", "copied", "first", "latest"))
+        manifest = {"operator": "decode_attention", "build_sha256": digest("manual")}
+        promotion = {
+            "baseline_commit": baseline, "git_commit": latest, "proposal_commit": latest,
+            "return": "round-return.zip", "summary_csv": "candidates/optimize_summary_test.csv",
+            "decision": {
+                "eligible": True, "run_id": digest("manual run")[:32],
+                "comparison_run_id": digest("baseline run")[:32],
+                "benchmark": [{"benchmark": "decode", "occurrence": 1, "baseline": "100", "baseline_unit": "us",
+                               "candidate": "90", "candidate_unit": "us", "latency_change_percent": "-10"}],
+            },
+            "manual": {
+                "name": "manual", "source_commit": source, "mode": "native",
+                "commits": [{"sha": first, "message": "## 123456789abc/0001 优化\n\n用户补充说明。"},
+                            {"sha": latest, "message": "speed up [load](other)\n\n复测说明。"}],
+                "files_manual": ["kernel.py"], "files_inherited": ["launcher.py"],
+                "files_total": ["kernel.py", "launcher.py"],
+            },
+        }
+        return manifest, promotion
+
+    def test_manual_promotion_keeps_ordered_provenance_and_measured_head(self):
+        manifest, promotion = self.manual_promotion()
+        promotion["decision"]["native_config_hits"] = {
+            "baseline": [{"kernel": "stage1", "key": "(1,)", "options": {"BLOCK_N": 64, "num_warps": 4}}],
+            "candidate": [{"kernel": "stage1", "key": "(1,)", "options": {"BLOCK_N": 64, "num_warps": 8}}],
+        }
+        event = journal.record_promotion(self.log, manifest, promotion)
+        self.assertEqual(journal.record_promotion(self.log, manifest, promotion), event)
+        self.assertEqual(json.loads(self.sidecar.read_bytes())["events"], [event])
+        self.assertEqual(event["promotion"]["manual"], promotion["manual"])
+        markdown = self.log.read_text(encoding="utf-8")
+        self.assertIn("相对复制源的净改动涉及 kernel.py", markdown)
+        self.assertIn("保留的继承改动涉及 launcher.py", markdown)
+        self.assertIn(promotion["manual"]["source_commit"], markdown)
+        self.assertIn(r"\#\# 123456789abc/0001 优化", markdown)
+        self.assertIn(r"speed up \[load\]\(other\)", markdown)
+        self.assertIn("100 us → 90 us", markdown)
+        self.assertIn(r"num\_warps 4 → 8", markdown)
+        self.assertNotIn("64 → 64", markdown)
+        self.assertIn(promotion["decision"]["run_id"], markdown)
+        self.assertEqual(markdown.count("100 us → 90 us"), 1)
+
+    def test_reviewed_manual_summary_and_reverted_changes(self):
+        manifest, promotion = self.manual_promotion()
+        promotion["manual"]["files_manual"] = []
+        promotion["manual"]["files_total"] = promotion["manual"]["files_inherited"]
+        event = journal.record_promotion(self.log, manifest, promotion)
+        self.assertIn("文件内容与复制源一致", event["text"])
+        self.assertNotIn("kernel.py", event["text"])
+        alternate_log = self.root / "reviewed.md"
+        detail = "保留复制源的启动顺序。手动试验最终恢复原实现。"
+        reviewed = journal.record_promotion(alternate_log, manifest, promotion, detail)
+        self.assertEqual(reviewed["text"], detail)
+        self.assertEqual(reviewed["promotion"]["manual"], promotion["manual"])
+
+    def test_manual_replay_promotion_records_original_history_and_new_measurement(self):
+        manifest, promotion = self.manual_promotion()
+        original_commit = promotion["git_commit"]
+        replay_commit = digest("replayed commit")[:40]
+        origin = dict(promotion.pop("manual"), original_git_commit=original_commit)
+        promotion.update(manual_origin=origin, git_commit=replay_commit, proposal_commit=replay_commit)
+
+        event = journal.record_promotion(self.log, manifest, promotion)
+        self.assertEqual(event["promotion"]["manual_origin"], origin)
+        markdown = self.log.read_text(encoding="utf-8")
+        self.assertIn(f"本轮重放实测提交 `{replay_commit}`", markdown)
+        self.assertIn(f"重放源为手动提交 `{original_commit}`", markdown)
+        self.assertIn("相对原轮次基线的净改动", markdown)
+        self.assertEqual(markdown.count("100 us → 90 us"), 1)
+        origin["original_git_commit"] = replay_commit
+        with self.assertRaisesRegex(ValueError, "must match the recorded HEAD"):
+            journal.record_promotion(self.log, manifest, promotion)
+
+    def test_ingests_manual_return_against_its_same_round_baseline(self):
+        _, promotion = self.manual_promotion()
+        baseline = self.workspace("baseline", git_commit=promotion["baseline_commit"])
+        before = journal.ingest(self.log, baseline, report())
+        candidate = self.workspace("manual", proposal="recorded-manual-commit", comparison="same-round",
+                                   git_commit=promotion["git_commit"], parent=before["manifest_sha256"],
+                                   parent_git_commit=promotion["baseline_commit"])
+        manifest_path = candidate / "profile-manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        write_json(manifest_path, dict(manifest, manual=promotion["manual"]))
+        run_path = candidate / "output/profile-run.json"
+        run = json.loads(run_path.read_bytes())
+        write_json(run_path, dict(run, comparison_run_id=before["run_id"],
+                                  manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest()))
+        (candidate / "output/summary.csv").write_text("kernel,duration\nstage1,90 us\n", encoding="utf-8")
+
+        result = journal.ingest(self.log, candidate, report(90))
+        self.assertEqual(result["manual"], promotion["manual"])
+        self.assertEqual(result["comparison"]["status"], "compared")
+        self.assertEqual(result["comparison"]["metrics"][0]["after"]["value"], 90)
+
     def replay_round(self):
         round_id = "d68003c5d066-20261210113000"
         name = "lazy-softmax"
