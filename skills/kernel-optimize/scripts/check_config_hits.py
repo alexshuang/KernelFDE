@@ -12,7 +12,11 @@ import sys
 from zipfile import BadZipFile
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "standalone-triton-op" / "scripts"))
+directory = Path(__file__).resolve().parent
+helpers = directory / "baseline"
+if not (helpers / "profile_workspace.py").is_file():
+    helpers = directory.parents[1] / "standalone-triton-op" / "scripts"
+sys.path.insert(0, str(helpers))
 from inspect_kernel_inputs import contiguous_stride, read_pt
 import profile_workspace as workspace
 
@@ -496,5 +500,5 @@ aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(score_mod, aux
         if (not isinstance(options, dict) or not required <= options.keys() <= required | EXTRA
                 or any(type(option) is not int for option in options.values())):
             raise ValueError(f"Native _get_config would reject options in {path} for {key}: {options!r}")
-        hits.append({"kernel": kernel, "key": key, "device": label, "path": path, "sha256": digest})
+        hits.append({"kernel": kernel, "key": key, "device": label, "path": path, "sha256": digest, "options": options})
     return hits[:1] if fused_route and _fused_replay(values, label) else hits

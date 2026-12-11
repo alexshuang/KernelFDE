@@ -52,6 +52,8 @@ GROUPED_IR = re.compile(rf"output/(?:[A-Za-z0-9_-]+-\d+-)?{GROUPED_STAGE1}\.(ttg
 GROUPED_XCD = re.compile(rf"output/{GROUPED_STAGE1}_metrics_xcd_\d+(?:_trace(\d+)_result\d+_dispatch(\d+))?\.csv")
 WIDE_V_PROFILE = "grouped-wide-v"
 SHA256 = re.compile(r"[0-9a-f]{64}")
+GIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+CASE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 CONFIG_PATH = re.compile(r"config/(?:[^/\\:]+/)*[^/\\:]+\.json")
 COVERAGE_MODES = {"native": "native", "tune": "tuned"}
 
@@ -291,6 +293,24 @@ def _fresh_baseline_run(path: Path, previous: tuple[tuple[int, int, int, int] | 
     return record
 
 
+def _candidate_name(name: object) -> bool:
+    return isinstance(name, str) and CASE_NAME.fullmatch(name) is not None and name not in {
+        "baseline", "final", "full_opts",
+    }
+
+
+def _manual_commit(name: str, manual: object) -> str:
+    if not isinstance(manual, dict) or manual.get("name") != name or manual.get("mode") not in ("native", "tune"):
+        raise ValueError(f"Invalid manual candidate metadata: {name}")
+    commits = manual.get("commits")
+    source = manual.get("source_commit")
+    if (not isinstance(source, str) or not GIT_SHA.fullmatch(source) or not isinstance(commits, list) or not commits
+            or any(not isinstance(commit, dict) or not isinstance(commit.get("sha"), str) or not GIT_SHA.fullmatch(commit["sha"])
+                   or not isinstance(commit.get("message"), str) for commit in commits)):
+        raise ValueError(f"Invalid manual candidate commit history: {name}")
+    return commits[-1]["sha"]
+
+
 def _read_phase(root: Path) -> dict:
     plan = _json_object(_evidence_file(root, ROUND))
     phase = plan.get("phase")
@@ -300,10 +320,8 @@ def _read_phase(root: Path) -> dict:
         raise ValueError(f"Invalid optimization phase: {root / ROUND}")
     if not isinstance(round_id, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*-[0-9]{14}", round_id):
         raise ValueError("Invalid optimization round ID")
-    if not isinstance(names, list) or (phase != "final" and not names) or any(
-        not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name)
-        or name in {"baseline", "final", "full_opts"} for name in names
-    ) or len(names) != len(set(names)):
+    if (not isinstance(names, list) or (phase != "final" and not names) or
+            any(not _candidate_name(name) for name in names) or len(names) != len(set(names))):
         raise ValueError("Invalid or duplicated phase candidate names")
     if plan.get("checker") not in (None, ["python", "correctness_check.py"]):
         raise ValueError("Expected the packaged correctness_check.py command")
@@ -328,6 +346,20 @@ def _read_phase(root: Path) -> dict:
     if (not isinstance(variants, dict) or variants.keys() - set(names)
             or any(recipe != WIDE_V_PROFILE for recipe in variants.values())):
         raise ValueError("Invalid candidate profiling variants")
+    manual = plan.get("manual_candidates", {})
+    if not isinstance(manual, dict) or manual.keys() - set(names) or (manual and phase != "round"):
+        raise ValueError("Invalid manual candidates in round descriptor")
+    for name, metadata in manual.items():
+        head = _manual_commit(name, metadata)
+        if (any(not isinstance(plan.get(key), dict) or plan[key].get(name) != head
+                for key in ("case_commits", "proposal_commits")) or modes[name] != metadata["mode"]):
+            raise ValueError(f"Round descriptor does not match manual candidate {name}")
+    replays = plan.get("manual_replays", {})
+    if (not isinstance(replays, dict) or replays.keys() - set(names) or replays.keys() & manual.keys()
+            or (replays and (phase != "round" or not isinstance(plan.get("carried_from"), dict)))
+            or any(not GIT_SHA.fullmatch(str(commit)) or plan["carried_from"].get(name) != commit
+                   for name, commit in replays.items())):
+        raise ValueError("Invalid manual configuration replays in round descriptor")
     return plan
 
 
@@ -433,12 +465,13 @@ def _recorded_configs(run: dict, *, required: bool = False) -> dict[str, str]:
     return configs
 
 
-def _manifest_configs(manifest: dict) -> dict[str, str]:
-    required = manifest.get("required_files")
-    if manifest.get("fixed_config_dir") != "config" or not isinstance(required, list):
+def _manifest_configs(manifest: dict, *, required: bool = True) -> dict[str, str]:
+    files = manifest.get("required_files")
+    directory = manifest.get("fixed_config_dir")
+    if not isinstance(files, list) or (directory != "config" and (required or directory is not None)):
         raise ValueError("Native case is missing its sealed config/ inventory")
     inventory = {}
-    for item in required:
+    for item in files:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             raise ValueError("Invalid manifest file inventory")
         path = item["path"]
@@ -449,13 +482,13 @@ def _manifest_configs(manifest: dict) -> dict[str, str]:
                 or item.get("role") != "runtime"):
             raise ValueError(f"Native configuration differs from the sealed inventory: {path}")
         inventory[path] = digest
-    if not inventory:
+    if required and not inventory:
         raise ValueError("Candidate has no sealed config/ files")
     return inventory
 
 
-def _sealed_config_inventory(root: Path, manifest: dict) -> dict[str, str]:
-    inventory = _manifest_configs(manifest)
+def _sealed_config_inventory(root: Path, manifest: dict, *, required: bool = True) -> dict[str, str]:
+    inventory = _manifest_configs(manifest, required=required)
     for path, digest in inventory.items():
         if _file_digest(_evidence_file(root, path)) != digest:
             raise ValueError(f"Native configuration differs from the sealed inventory: {path}")
@@ -483,12 +516,18 @@ def _verify_native_check(root: Path | None, run: dict, inventory: dict[str, str]
         if (inventory.get(path) != hit["sha256"] or hit.get("device", label) != label
                 or PurePosixPath(path).name != f"{kernel}-device={label}.json"):
             raise ValueError(f"Native config match is not bound to the sealed file: {path}")
+        options = hit.get("options")
+        if options is not None and (not isinstance(options, dict) or not options
+                                    or any(type(value) is not int for value in options.values())):
+            raise ValueError(f"Invalid native options for {key!r} in {path}")
         if root is not None:
             if path not in documents:
                 documents[path] = _json_object(_evidence_file(root, path)).get("config")
             config = documents[path]
             if not isinstance(config, dict) or not isinstance(config.get(key), dict) or not config[key]:
                 raise ValueError(f"Native preflight key {key!r} is missing from {path}")
+            if options is not None and options != config[key]:
+                raise ValueError(f"Native preflight options for {key!r} differ from {path}")
 
 
 def _dispatch_count(root: Path, run_id: str, files: dict) -> int | None:
@@ -633,7 +672,8 @@ def _validate_optional_profile(root: Path, run: dict, profile: dict) -> dict:
 
 def _case_evidence(root: Path, result: dict, *, expected_mode: str | None,
                    native_check: object = None, final: bool = False, benchmark_round: bool = False,
-                   verify_config_files: bool = True) -> dict:
+                   verify_config_files: bool = True, manual: dict | None = None,
+                   manual_replay: str | None = None) -> dict:
     if expected_mode not in COVERAGE_MODES:
         raise ValueError("Missing build-time replay mode for this case")
     files = result.get("files")
@@ -651,6 +691,8 @@ def _case_evidence(root: Path, result: dict, *, expected_mode: str | None,
         if not SHA256.fullmatch(str(digest)) or _file_digest(_evidence_file(root, relative)) != digest:
             raise ValueError(f"Evidence has changed: {relative}")
     manifest, run = _verify_profile(root, files[MANIFEST])
+    if manifest.get("manual") != manual or manifest.get("manual_replay") != manual_replay:
+        raise ValueError("Manual candidate provenance does not match the round descriptor")
     if run["run_id"] != result.get("run_id") or result.get("mode", expected_mode) != expected_mode:
         raise ValueError("Evidence does not match the recorded run ID")
     if expected_mode == "tune" and any(
@@ -665,7 +707,11 @@ def _case_evidence(root: Path, result: dict, *, expected_mode: str | None,
 
     inventory = {}
     if not final:
-        inventory = _sealed_config_inventory(root, manifest) if verify_config_files else _manifest_configs(manifest)
+        required = expected_mode == "native" or (manual is None and manual_replay is None)
+        if verify_config_files:
+            inventory = _sealed_config_inventory(root, manifest, required=required)
+        else:
+            inventory = _manifest_configs(manifest, required=required)
     if expected_mode == "native":
         _verify_native_check(root if verify_config_files else None, run, inventory, native_check)
     if final and manifest.get("fixed_config_dir") is not None:
@@ -694,7 +740,8 @@ def _case_evidence(root: Path, result: dict, *, expected_mode: str | None,
         record["profiling"] = profiling
     return {"record": record, "manifest": manifest, "run": run,
             "correctness": correctness, "measurements": measurements, "config_inventory": inventory,
-            "mode": expected_mode, "dispatch_count": dispatch_count}
+            "mode": expected_mode, "dispatch_count": dispatch_count,
+            "native_config_hits": native_check["hits"] if expected_mode == "native" else []}
 
 
 def _load_phase_results(root: Path) -> tuple[dict, dict, dict]:
@@ -734,7 +781,9 @@ def _load_phase_results(root: Path) -> tuple[dict, dict, dict]:
             try:
                 evidence = _case_evidence(root / relative, case,
                                           expected_mode=modes.get(name), native_check=checks.get(name),
-                                          final=plan["phase"] == "final", benchmark_round=benchmark_round)
+                                          final=plan["phase"] == "final", benchmark_round=benchmark_round,
+                                          manual=plan.get("manual_candidates", {}).get(name),
+                                          manual_replay=plan.get("manual_replays", {}).get(name))
                 if (not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", str(commits[name]))
                         or evidence["manifest"].get("git_commit") != commits[name]
                         or (benchmark_round and case.get("git_commit") != commits[name])):
@@ -825,10 +874,11 @@ def _compare_cases(before: dict, after: dict, *, final: bool, positive_only: boo
     old, new = before["run"], after["run"]
     if not _same_replay(old, new):
         return _decision("pending", ["Comparison run, operator, PT, device or runtime does not match"])
+    manual = after["manifest"].get("manual") or after["manifest"].get("manual_replay")
     if not final:
         if after["manifest"].get("parent_manifest_sha256") != old.get("manifest_sha256"):
             return _decision("pending", ["Candidate is not bound to the compared baseline manifest"])
-        if before["config_inventory"] != after["config_inventory"]:
+        if before["config_inventory"] != after["config_inventory"] and not manual:
             return _decision("pending", ["Sealed baseline and candidate config/ inventories do not match"])
     try:
         rows, ratios = _timing_comparison(before["measurements"], after["measurements"])
@@ -841,6 +891,10 @@ def _compare_cases(before: dict, after: dict, *, final: bool, positive_only: boo
                 "comparison_mode": before["mode"], "mode": after["mode"], "score": str(score),
                 "baseline_git_commit": before["manifest"].get("git_commit"),
                 "git_commit": after["manifest"].get("git_commit")}
+    if not final and manual:
+        evidence["native_config_hits"] = {"baseline": before["native_config_hits"], "candidate": after["native_config_hits"]}
+        if before["config_inventory"] != after["config_inventory"]:
+            evidence["config_inventory"] = {"baseline": before["config_inventory"], "candidate": after["config_inventory"]}
     if positive_only:
         if max(ratios) <= 1 and min(ratios) < Decimal("0.97"):
             return _decision("accepted", ["A matched workload improved by more than 3% without a regression"],
@@ -1137,19 +1191,22 @@ def _profile_benchmark_case(case: Path, run: dict, record: dict, *, variant_reci
             raise ValueError(f"Profiling changed the benchmark evidence: {path}")
 
 
-def _profile_targets(plan: dict, case_dirs: dict[str, Path], cases: dict, profile_level: int) -> set[str]:
+def _profile_targets(plan: dict, case_dirs: dict[str, Path], cases: dict, profile_level: int) -> tuple[set[str], set[str]]:
+    """Choose profiling targets and identify comparable manual timing rows."""
     correct = [name for name in plan["candidates"] if cases[name].get("correctness") == "passed"]
+    manual_names = plan.get("manual_candidates", {}).keys() | plan.get("manual_replays", {}).keys()
     baseline_passed = cases["baseline"].get("correctness") == "passed"
     targets = {"baseline"} if plan.get("profile_baseline") and baseline_passed else set()
     if profile_level == 3:
-        return targets.union(correct)
+        targets.update(correct)
+        correct = [name for name in correct if name in manual_names]
     if not correct or not baseline_passed:
-        return targets
+        return targets, set()
 
     checks = plan.get("config_checks")
     if not isinstance(checks, dict):
         print("Skipping profiling without valid build-time config checks", file=sys.stderr, flush=True)
-        return targets
+        return targets, set()
 
     verified = {}
     for name in ("baseline", *correct):
@@ -1158,23 +1215,114 @@ def _profile_targets(plan: dict, case_dirs: dict[str, Path], cases: dict, profil
             # witness on device, and recheck the config files when importing the return.
             verified[name] = _case_evidence(case_dirs[name], cases[name], expected_mode=plan["case_modes"][name],
                                             native_check=checks.get(name), benchmark_round=True,
-                                            verify_config_files=False)
+                                            verify_config_files=False, manual=plan.get("manual_candidates", {}).get(name),
+                                            manual_replay=plan.get("manual_replays", {}).get(name))
         except CASE_ERRORS as error:
             print(f"{name}: Cannot compare for profiling. {error}", file=sys.stderr, flush=True)
-    if "integration" in plan:
+    if profile_level != 3 and "integration" in plan:
         integration = _integration_validation(plan, verified)
         if integration["control_usable"]:
             targets.add(integration["control"])
         verified.pop(integration["control"], None)
         if integration["status"] != "confirmed":
-            return targets
+            return targets, set()
     baseline = verified.pop("baseline", None)
     if baseline is None:
-        return targets
+        return targets, set()
     decisions = {name: _compare_cases(baseline, evidence, final=False, positive_only=True)
                  for name, evidence in verified.items()}
-    ranked = rank_candidates(decisions)
-    return targets.union(ranked[:1] if profile_level == 1 else ranked)
+    if profile_level != 3:
+        ranked = rank_candidates(decisions)
+        targets.update(ranked[:1] if profile_level == 1 else ranked)
+    comparable_manual = {name for name in manual_names if "benchmark" in decisions.get(name, {})}
+    return targets, comparable_manual
+
+
+def _prepare_manual_candidate(root: Path, case: Path) -> dict:
+    helper = _evidence_file(root, "baseline/profile_workspace.py")
+    result = subprocess.run([sys.executable, str(helper), "prepare-manual", str(case)],
+                            capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError(result.stderr.decode("utf-8", errors="replace").strip() or "Could not prepare the manual checkout")
+    manifest = json.loads(result.stdout)
+    if not isinstance(manifest, dict):
+        raise ValueError("Manual preparation did not return a profiling manifest")
+    if _manual_commit(case.name, manifest.get("manual")) != manifest.get("git_commit"):
+        raise ValueError("Prepared manifest does not match the latest manual commit")
+    return manifest
+
+
+def _manual_config_hits(case: Path, module: str, device: dict) -> list[dict]:
+    try:
+        from manual_config_hits import check_config_hits
+    except ModuleNotFoundError as error:
+        if error.name != "manual_config_hits":
+            raise
+        from check_config_hits import check_config_hits
+    exports = [f"{name}={value}" for name, value in _replay_environment(case).items()]
+    return check_config_hits(case, module=module, device=device, environment=exports)
+
+
+def _register_manual_candidates(root: Path, plan: dict) -> dict:
+    previous = plan.get("manual_candidates", {})
+    declared = [name for name in plan["candidates"] if name not in previous]
+    original = set(declared)
+    directory = root / "candidates"
+    if not directory.exists():
+        return plan
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+    ):
+        raise ValueError("Expected a real candidates/ directory")
+    dirs = [case for case in sorted(directory.iterdir()) if case.name not in original and not case.name.startswith(".")
+            and (case.is_dir() or case.is_symlink())]
+    if not previous and not dirs:
+        return plan
+    if any(not isinstance(plan.get(key), dict) for key in ("case_commits", "proposal_commits", "config_checks")):
+        raise ValueError("Round descriptor is missing commit or configuration metadata for manual registration")
+
+    modes = {name: mode for name, mode in plan["case_modes"].items() if name not in previous}
+    commits = {name: commit for name, commit in plan["case_commits"].items() if name not in previous}
+    proposals = {name: commit for name, commit in plan["proposal_commits"].items() if name not in previous}
+    checks = {name: check for name, check in plan["config_checks"].items() if name not in previous}
+    baseline_check = checks.get("baseline")
+    device = baseline_check.get("device") if isinstance(baseline_check, dict) else None
+    manual = {}
+    for case in dirs:
+        try:
+            info = case.lstat()
+            if (not _candidate_name(case.name) or not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+                raise ValueError("Expected a real candidate directory with a lowercase name")
+            manifest = _prepare_manual_candidate(root, case)
+        except CASE_ERRORS as error:
+            print(f"{case.name}: Skipping manual candidate. {error}", file=sys.stderr, flush=True)
+            continue
+
+        metadata = manifest["manual"]
+        name, mode, head = case.name, metadata["mode"], manifest["git_commit"]
+        manual[name], modes[name], commits[name], proposals[name] = metadata, mode, head, head
+        if mode == "native":
+            try:
+                if not isinstance(device, dict):
+                    raise ValueError("Round baseline has no verified target device")
+                hits = _manual_config_hits(case, plan["fixed_module"], device)
+            except (*CASE_ERRORS, KeyError, ImportError) as error:
+                print(f"{name}: Manual benchmark has no verified native configuration. {error}",
+                      file=sys.stderr, flush=True)
+            else:
+                checks[name] = {"device": device, "hits": hits}
+
+    effective = {**plan, "candidates": [*declared, *manual], "case_modes": modes, "case_commits": commits,
+                 "proposal_commits": proposals, "config_checks": checks}
+    if manual:
+        effective["manual_candidates"] = manual
+    else:
+        effective.pop("manual_candidates", None)
+    if effective != plan:
+        _write_json(root / ROUND, effective)
+    return effective
 
 
 def _run_benchmark_round(root: Path, plan: dict, *, hbm_bandwidth: bool, profile_level: int) -> Path:
@@ -1184,6 +1332,7 @@ def _run_benchmark_round(root: Path, plan: dict, *, hbm_bandwidth: bool, profile
         not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", str(value)) for value in commits.values()
     ):
         raise ValueError("Round descriptor does not identify every case commit")
+    descriptor_sha256 = _file_digest(root / ROUND)
     case_dirs = {name: root / relative for name, relative in paths.items()}
     for case in case_dirs.values():
         if not case.is_dir():
@@ -1217,7 +1366,8 @@ def _run_benchmark_round(root: Path, plan: dict, *, hbm_bandwidth: bool, profile
 
     baseline = timings.get("baseline")
     baseline_run = runs.get("baseline")
-    targets = _profile_targets(plan, case_dirs, cases, profile_level)
+    targets, comparable_manual = _profile_targets(plan, case_dirs, cases, profile_level)
+    manual_names = plan.get("manual_candidates", {}).keys() | plan.get("manual_replays", {}).keys()
     variants = plan.get("profile_variants", {})
     for name, run in runs.items():
         case = case_dirs[name]
@@ -1235,9 +1385,9 @@ def _run_benchmark_round(root: Path, plan: dict, *, hbm_bandwidth: bool, profile
             report_rows = [_failed_row(name, record["error"])]
         else:
             reference = None
-            if baseline_run is not None and cases["baseline"].get("correctness") == record["correctness"] == "passed" and (
-                name == "baseline" or _same_replay(baseline_run, runs[name])
-            ):
+            if (baseline_run is not None and cases["baseline"].get("correctness") == record["correctness"] == "passed"
+                    and (name == "baseline" or _same_replay(baseline_run, runs[name]))
+                    and (name not in manual_names or name in comparable_manual)):
                 reference = baseline
             try:
                 report_rows = _summary_rows(name, reference, timings[name])
@@ -1250,9 +1400,11 @@ def _run_benchmark_round(root: Path, plan: dict, *, hbm_bandwidth: bool, profile
             _associate_hbm_report(hbm_report, baseline_run)
         except CASE_ERRORS as error:
             print(f"HBM bandwidth: Could not link report to baseline run. {error}", file=sys.stderr, flush=True)
+    if descriptor_sha256 != _file_digest(root / ROUND):
+        raise ValueError("Round descriptor changed during the benchmark and profiling run")
     summary = _save_summary(root / "candidates", rows, ROUND_SUMMARY_FIELDS)
     _write_json(root / RESULTS, {**{key: plan[key] for key in ("schema_version", "phase", "round_id")},
-                                 "descriptor_sha256": _file_digest(root / ROUND),
+                                 "descriptor_sha256": descriptor_sha256,
                                  "baseline_git_commit": commits["baseline"],
                                  "baseline_run_id": cases["baseline"].get("run_id"),
                                  "summary_csv": summary.relative_to(root).as_posix(),
@@ -1334,6 +1486,7 @@ def run_round(root: Path, *, all_candidates: bool = False, hbm_bandwidth: bool =
         root = root.resolve()
         plan = _read_phase(root)
         if plan["phase"] == "round":
+            plan = _register_manual_candidates(root, plan)
             return _run_benchmark_round(root, plan, hbm_bandwidth=hbm_bandwidth, profile_level=profile_level)
         if profile_level == 1:
             return _run_phase(root, hbm_bandwidth=hbm_bandwidth)
@@ -1472,6 +1625,7 @@ def write_round_zip(root: Path, destination: Path) -> Path:
     destination = destination.absolute()
     plan = _read_phase(root)
     links = _shared_input_links(root, plan)
+    registered = set(plan["candidates"])
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=f".{destination.name}.", suffix=".tmp",
                                      delete=False) as stream:
         staged = Path(stream.name)
@@ -1481,6 +1635,10 @@ def write_round_zip(root: Path, destination: Path) -> Path:
             for path in sorted(root.rglob("*")):
                 relative = path.relative_to(root)
                 parts = relative.parts
+                if (plan["phase"] == "round" and len(parts) >= 2 and parts[0] == "candidates"
+                        and parts[1] not in registered
+                        and (len(parts) > 2 or path.is_dir() or path.is_symlink())):
+                    continue
                 if path in {staged, destination} or "__pycache__" in parts or any(
                     part.startswith(".triton-cache.") for part in parts
                 ) or any(

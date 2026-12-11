@@ -35,6 +35,12 @@ description: 诊断 HCU 上 Triton kernel 的性能。结合 AMDGCN、TTGIR、xp
 5. 对 masked gather 的尾组，先从已验证的组首槽和 lane 编号重建整组地址，再添加连续性提示。确认组内每个地址都落在可读的同一物理页，使用组 mask 加载，并在参与计算前按原逐 lane 有效性恢复掩码值。活动组的任一条件不成立时走原 gather。
 6. 用 `constexpr` 条件包住整个仅适用于部分配置的快速路径。普通赋值的 `False` 可成为标量 tensor，前端会检查运行时分支的两支。为各分支的局部偏移分别命名，仅合并同 shape、同 dtype 的结果。用空编译缓存覆盖 autotune 实际尝试的配置，再核对数值和 codegen。[Triton 分支编译实现](https://github.com/triton-lang/triton/blob/main/python/triton/compiler/code_generator.py)
 
+## 冷分支、值打包与融合写回
+
+- 冷回退即使在采样中零命中，也可能让整个编译变体保留 LDS 分配、寄存器或布局合流。先对照动态命中与静态 `local_alloc`。上游明确保证地址、布局和有效范围时，可以独立测编译期专用变体，并保留通用入口。需要运行时分流时，把验证和回退派发一起计入整算子。
+- 低精度尾部的掩码可按实际寄存器布局打包。按位宽核对每个元素的掩码、字节顺序和 NaN 清零语义，比较目标源码位置的逐元素选择、打包指令、VGPR 和实测驻留。传输字节与 LDS 不变时，较少的临时寄存器和较高驻留也能解释延迟下降。
+- 分开测融合省去派发和省去中间值写回。只有调用契约明确允许时，才省略中间值的存储与仅服务该输出的计算。用等价写回对照量化它的成本，并核对有效输出、空输入、非有限值和其他消费者仍需的中间结果。 [Decode Attention 测量案例](references/operators/decode-attention-fwd-optimization/SKILL.md)
+
 ## Clamp 与整块、尾块
 
 - 在至少存在一个已初始化、可合法读取的元素时，可以先钳位地址再 load，随后恢复无效 lane 原来的 `other` 或等效计算语义。确认空输入有独立保护。检查 NaN、归约单位元、重复读取和写入侧的 mask，保持 store 和 atomic 的原副作用。`tl.where` 会求值两支，先构造安全指针，再使用它选择加载后的值。[Triton `load`](https://triton-lang.org/main/python-api/generated/triton.language.load.html) · [Triton `where`](https://triton-lang.org/main/python-api/generated/triton.language.where.html)

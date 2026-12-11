@@ -218,6 +218,64 @@ printf 'Launch\\nWaves,,1\\n' > "$result/dispatch_1_test_kernel/metrics/xcd_0.cs
             self.assertEqual(evidence(), before)
             self.assertFalse(list(root.glob(".triton-cache.*")))
 
+    def test_manual_copied_native_recipe_uses_committed_tuned_import(self):
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            git = shutil.which("git")
+            bash = Path(git).parent.parent / "bin/bash.exe" if git else None
+        if not bash or not Path(bash).is_file():
+            self.skipTest("Bash is not available")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "manual-20261210101400"
+            baseline = root / "baseline"
+            (baseline / "inputs").mkdir(parents=True)
+            (baseline / "inputs/case.pt").write_bytes(b"selected PT")
+            (baseline / "case.py").write_bytes(b"op = 'native'\n")
+            (baseline / "tune_case.py").write_bytes(b"op = 'tuned'\n")
+            (baseline / "profile_environment.py").write_bytes(b"def write_profile_environment(path):\n"
+                                                               b"    path.write_text('{}')\n")
+            (baseline / "tritonx.py").write_bytes(b"import os\n"
+                                                  b"class Replay:\n"
+                                                  b"    def replay_all(self):\n"
+                                                  b"        assert os.environ['TRITON_HCUTUNE'] == '1'\n"
+                                                  b"    def benchmark(self, *, save_path):\n"
+                                                  b"        pass\n"
+                                                  b"def replay_inputs(target):\n"
+                                                  b"    assert target == 'tuned'\n"
+                                                  b"    return Replay()\n")
+            profiling.render(baseline, tune_module="tune_case", fixed_module="case", entry="op")
+            shutil.copyfile(SCRIPTS / "profile_workspace.py", baseline / "profile_workspace.py")
+            workspace.seal(baseline, operator="op", entry="op", pt="inputs/case.pt",
+                           code=["case.py", "tune_case.py"],
+                           runtime=["prof.py", "prof.sh", "profile_workspace.py", "profile_environment.py", "tritonx.py"])
+            manual = root / "candidates" / "my-tune"
+            shutil.copytree(baseline, manual)
+            plan = {"phase": "round", "round_id": root.name, "candidates": [], "fixed_module": "case",
+                    "tune_module": "tune_case", "case_commits": {"baseline": workspace._head(baseline)}}
+            (root / "round.json").write_bytes(workspace._json_bytes(plan))
+            tools = root / "tools"
+            tools.mkdir()
+            python = tools / "python"
+            executable = shlex.quote(Path(sys.executable).as_posix())
+            python.write_bytes(f'#!/usr/bin/env bash\nexec {executable} "$@"\n'.encode())
+            python.chmod(0o755)
+            prof = manual / "prof.py"
+            prof.write_bytes(prof.read_bytes().replace(b"from case import", b"from tune_case import"))
+            command = [str(bash), "-c", 'export PATH="$PWD/../../tools:$PATH"; bash prof.sh --bench-only']
+            dirty = subprocess.run(command, cwd=manual, capture_output=True, text=True)
+            self.assertNotEqual(dirty.returncode, 0)
+            self.assertIn("Commit the manual candidate's changes", dirty.stderr)
+            self.assertFalse((manual / "output").exists())
+
+            head = workspace._commit_sources(manual, ["prof.py"], "Run the tuning entrypoint")
+            captured = subprocess.run(command, cwd=manual, capture_output=True, text=True)
+            self.assertEqual(captured.returncode, 0, captured.stdout + captured.stderr)
+            manifest = workspace.load_verified(manual)
+            self.assertEqual((manifest["git_commit"], manifest["manual"]["mode"]), (head, "tune"))
+            run = json.loads((manual / "output/profile-run.json").read_bytes())
+            self.assertEqual(run["environment"]["extra"]["tuning_mode"], "tuned")
+
     def test_prepare_upgrades_shared_runtime_without_mutating_candidate_history(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -332,8 +390,9 @@ if [[ -z "$MOCK_XCU_SINGLE_TRACE" ]]; then
     touch output/nested/trace2.perf
 fi
 ''',
-                "xcu": '''[[ "$#" -eq 9 && "$1" == stats && "$2" == -P && -f "$3" ]]
+                "xcu": '''[[ "$#" -eq 11 && "$1" == stats && "$2" == -P && -f "$3" ]]
 [[ "$4" == -S && "$5" == speed_of_light,memory_workload,memory_chart,compute_workload,wave_state,occupancy,instruction_statistics,scheduler_statistics,launch_statistics ]]
+[[ "${10}" == --sqtt-sections && "${11}" == dispatch_summary,cu_balance,hot_inst,bubbles ]]
 tmp_root="$(cd /tmp && pwd -P)"
 [[ "$6" == -D && "$7" == "$tmp_root/kernelfde-xcu."??????/trace* && "$8" == -F && "$9" == csv ]]
 [[ -d "$7" && -z "$(ls -A -- "$7")" ]]

@@ -38,12 +38,9 @@ if [[ ( "$action" == full || "$action" == profile-only ) && -n "$extra_trace_ker
     echo "KERNELFDE_XPROF_EXTRA_KERNELS expects comma-separated kernel identifiers" >&2
     exit 2
 fi
-tools=(python)
+tools=()
 if [[ "$action" == full || "$action" == profile-only ]]; then
     tools+=(xprof xcu)
-fi
-if [[ "$profile_mode" == tuned && ( "$action" == full || "$action" == benchmark ) ]]; then
-    tools+=(opt_config_cli)
 fi
 
 lock=.prof.lock
@@ -90,12 +87,10 @@ if [[ "$action" == profile-only || "$action" == discard-benchmark-cache ]]; then
         exit 1
     fi
 fi
-for tool in "${tools[@]}"; do
-    if ! command -v "$tool" >/dev/null; then
-        echo "Missing required command: $tool" >&2
-        exit 1
-    fi
-done
+if ! command -v python >/dev/null; then
+    echo "Missing required command: python" >&2
+    exit 1
+fi
 
 for directory in output perf_out; do
     if [[ -L "$directory" || ( -e "$directory" && ! -d "$directory" ) ]]; then
@@ -119,9 +114,21 @@ preserve_previous() {
 if [[ "$action" == profile-only ]]; then
     run_token="$(python profile_workspace.py resume . --run-id "$run_id" --tuning-mode "$profile_mode")"
     profile_output="${cache_dir##*/}/profile-output"
-    mkdir -- "$profile_output"
 else
     run_token="$(python profile_workspace.py begin .)"
+fi
+profile_mode="$(python -c 'import json, sys; print(json.loads(sys.argv[1]).get("tuning_mode", sys.argv[2]))' "$run_token" "$profile_mode")"
+if [[ "$profile_mode" == tuned && ( "$action" == full || "$action" == benchmark ) ]]; then
+    tools+=(opt_config_cli)
+fi
+for tool in "${tools[@]}"; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Missing required command: $tool" >&2
+        exit 1
+    fi
+done
+if [[ "$action" == profile-only ]]; then
+    mkdir -- "$profile_output"
 fi
 inputs=(inputs/*.pt)
 if [[ ${#inputs[@]} -ne 1 || ! -f "${inputs[0]:-}" ]]; then

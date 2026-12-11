@@ -872,15 +872,195 @@ def archive_round(root, *, replace=False):
     return destination
 
 
+def _manual_round(root):
+    if root.parent.name != "candidates" or not (root.parent.parent / "round.json").is_file():
+        return None
+    plan = json.loads(_regular_file(root.parent.parent, "round.json").read_bytes())
+    if not isinstance(plan, dict) or plan.get("phase") != "round" or not isinstance(plan.get("candidates"), list):
+        return None
+    manual = plan.get("manual_candidates", {})
+    if not isinstance(manual, (list, dict)):
+        raise ValueError("Invalid manual candidate list in round.json")
+    if root.name in plan["candidates"] and root.name not in manual:
+        return None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", root.name) or root.name in {"baseline", "final", "full_opts"}:
+        raise ValueError(f"Invalid manual candidate directory name: {root.name}")
+    return plan
+
+
+def _manual_mode(root, plan, entry):
+    try:
+        tree = ast.parse(_regular_file(root, "prof.py").read_bytes(), filename=str(root / "prof.py"))
+    except SyntaxError as error:
+        raise ValueError(f"Cannot read manual candidate prof.py: {error}") from error
+    modules = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level == 0
+               for name in node.names if name.name == entry}
+    fixed, tune = plan.get("fixed_module"), plan.get("tune_module")
+    if fixed and modules == {fixed}:
+        return "native"
+    if tune and modules == {tune}:
+        return "tune"
+    raise ValueError(f"Import {entry} from {fixed} or {tune} in the committed prof.py")
+
+
+def _manual_role(path, inherited):
+    parts = _required_parts(path)
+    if parts[0].casefold() == "inputs" or path.lower().endswith(".pt"):
+        raise ValueError(f"Do not commit replay inputs in a manual candidate: {path}")
+    if path in inherited:
+        return inherited[path]
+    if parts[0] == CONFIG_DIRECTORY and path.lower().endswith(".json"):
+        return "runtime"
+    if path.lower().endswith(".py"):
+        return "code"
+    raise ValueError(f"Manual candidate tracks a file outside its profiling sources: {path}")
+
+
+def _manual_clean_head(root):
+    head = _head(root)
+    if head is None:
+        raise ValueError("A manual candidate needs the copied workspace's Git history")
+    status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
+    if status:
+        paths = status.decode("utf-8", errors="replace").rstrip("\0").replace("\0", ", ")
+        raise ValueError(f"Commit the manual candidate's changes before running: {paths}")
+    return head
+
+
+def _manual_inventory(root, declared, head, *, copied=None):
+    inherited = {file["path"]: file["role"] for origin in (declared, copied or declared)
+                 for file in origin["required_files"] if file["role"] != "input_pt"}
+    tracked = _git_paths(root, "ls-tree", "-r", "--name-only", "-z", head) - {".gitignore"}
+    runtime = {file["path"] for file in declared["required_files"] if file["role"] == "runtime"
+               and not file["path"].startswith(f"{CONFIG_DIRECTORY}/")}
+    if not runtime <= tracked:
+        raise ValueError(f"Manual candidate is missing profiling runtime files: {sorted(runtime - tracked)}")
+    return [{"path": path, "role": _manual_role(path, inherited)} for path in sorted(tracked)]
+
+
+def _manual_commits(root, source_commit, head):
+    commits = list(_linear_commits(root, source_commit, head))
+    return [{"sha": commit,
+             "message": _git(root, "show", "-s", "--encoding=UTF-8", "--format=%B", commit)
+             .stdout.decode("utf-8").rstrip("\n")}
+            for _, commit in reversed(commits)]
+
+
+def _prepare_manual(root, plan):
+    base = root.parent.parent / "baseline"
+    base_manifest, base_digest = _verified(base)
+    base_head = _head(base)
+    if base_head is None or plan.get("case_commits", {}).get("baseline") != base_head:
+        raise ValueError("The manual candidate's sibling baseline does not match this round")
+    _git_baseline(base, base_manifest)
+    with _exclusive(_directory(root) / ".profile-package.lock"):
+        manifest, _ = _declared(root)
+        for key in ("operator", "entry", "pt_path", "pt_sha256", "input_shapes"):
+            if manifest.get(key) != base_manifest.get(key):
+                raise ValueError(f"Manual candidate changed baseline {key}")
+        head = _manual_clean_head(root)
+        manual = manifest.get("manual")
+        source_commit = manifest.get("git_commit", base_head)
+        if isinstance(manual, dict) and manual.get("name") == root.name:
+            source_commit = manual.get("source_commit")
+        if not isinstance(source_commit, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", source_commit):
+            raise ValueError("The copied workspace does not identify its original Git commit")
+        history = list(_linear_commits(root, base_head, head))
+        if source_commit not in {base_head, *(commit for _, commit in history)}:
+            raise ValueError("Manual candidate HEAD must descend from its copied Git commit")
+        commits = _manual_commits(root, source_commit, head)
+        if not commits:
+            raise ValueError("Commit at least one manual optimization in the copied candidate before running")
+
+        files = _manual_inventory(root, base_manifest, head, copied=manifest)
+        inherited = {file["path"]: file["role"] for origin in (base_manifest, manifest)
+                     for file in origin["required_files"] if file["role"] != "input_pt"}
+        for parent, commit in history:
+            changed = _git_paths(root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", parent, commit, "--")
+            for path in changed - {".gitignore"}:
+                _manual_role(path, inherited)
+        mode = _manual_mode(root, plan, manifest["entry"])
+        pt = manifest["pt_path"]
+        candidate = {**manifest, "git_commit": head, "comparison_run_id": SAME_ROUND,
+                     "proposal_id": f"{plan['round_id']}-manual-{root.name}-{head}",
+                     "parent_git_commit": base_head, "parent_manifest_sha256": base_digest, "shared_input": True,
+                     "manual": {"name": root.name, "source_commit": source_commit, "commits": commits, "mode": mode},
+                     "required_files": [*files, {"path": pt, "role": "input_pt"}]}
+        candidate.pop("manual_replay", None)
+        candidate.pop("manual_replay_mode", None)
+        candidate.pop("manual_origin", None)
+        actual = _materialize(root, candidate)
+        check_build_collision(base_manifest, actual)
+        check_build_collision(manifest, actual)
+        paths = _git_paths(root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base_head, head, "--")
+        paths.discard(".gitignore")
+        if not paths:
+            raise ValueError("The manual candidate has no profiling changes compared with the baseline")
+        patch = _git(root, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+                     "--src-prefix=a/", "--dst-prefix=b/", base_head, head, "--").stdout
+        actual["changes_patch_sha256"] = _sha256(patch)
+        manifest_path = root / MANIFEST
+        patch_path = root / PATCH
+        old_patch = _regular_file(root, PATCH).read_bytes() if _exists(patch_path) else None
+        if old_patch != patch:
+            _write(patch_path, patch, replace=old_patch is not None)
+        try:
+            data = _json_bytes(actual)
+            if manifest_path.read_bytes() != data:
+                _write(manifest_path, data, replace=True)
+        except OSError:
+            if old_patch is None:
+                patch_path.unlink()
+            elif old_patch != patch:
+                _write(patch_path, old_patch, replace=True)
+            raise
+        return actual
+
+
+def prepare_manual(root):
+    root = _directory(Path(root).absolute())
+    plan = _manual_round(root)
+    if plan is None:
+        raise ValueError("Place a copied workspace under the current round's candidates directory")
+    lock = root / ".prof.lock"
+    try:
+        lock.mkdir()
+    except FileExistsError as error:
+        raise ValueError(f"Another profiling run holds {lock}") from error
+    try:
+        return _prepare_manual(root, plan)
+    finally:
+        lock.rmdir()
+
+
+def _manual_tuning_mode(root, manifest):
+    manual = manifest.get("manual")
+    mode = manual.get("mode") if isinstance(manual, dict) else manifest.get("manual_replay_mode")
+    if mode is None:
+        return None
+    if mode not in ("native", "tune"):
+        raise ValueError("Invalid manual profiling mode")
+    if _manual_clean_head(root) != manifest.get("git_commit"):
+        raise ValueError("The manual Git HEAD changed after this run started")
+    return "tuned" if mode == "tune" else "native"
+
+
 def begin(root):
+    root = Path(root).absolute()
+    plan = _manual_round(root)
+    if plan is not None:
+        _prepare_manual(root, plan)
     manifest, manifest_sha = _verified(root)
     if manifest.get("shared_input"):
         _shared_pt_file(root, manifest["pt_path"], manifest["pt_sha256"], restore=True)
-    return {"run_id": uuid.uuid4().hex, "manifest_sha256": manifest_sha}
+    result = {"run_id": uuid.uuid4().hex, "manifest_sha256": manifest_sha}
+    mode = _manual_tuning_mode(root, manifest)
+    return {**result, "tuning_mode": mode} if mode else result
 
 
 def resume(root, run_id, tuning_mode):
     manifest, manifest_sha = _verified(root)
+    manual_mode = _manual_tuning_mode(root, manifest)
     run = json.loads(_regular_file(root, f"output/{RUN}").read_bytes())
     if not isinstance(run, dict) or any(run.get(key) != value for key, value in {
         "run_id": run_id, "schema_version": SCHEMA_VERSION, "manifest_sha256": manifest_sha,
@@ -889,9 +1069,10 @@ def resume(root, run_id, tuning_mode):
         raise ValueError("The cached benchmark does not match the current workspace and run ID")
     environment = run.get("environment")
     extra = environment.get("extra") if isinstance(environment, dict) else None
-    if not isinstance(extra, dict) or extra.get("tuning_mode") != tuning_mode:
+    if not isinstance(extra, dict) or extra.get("tuning_mode") != (manual_mode or tuning_mode):
         raise ValueError("The cached benchmark does not match the generated profiling recipe")
-    return {"run_id": run_id, "manifest_sha256": manifest_sha}
+    result = {"run_id": run_id, "manifest_sha256": manifest_sha}
+    return {**result, "tuning_mode": manual_mode} if manual_mode else result
 
 
 def _effective_configs(root):
@@ -912,6 +1093,10 @@ def _effective_configs(root):
 
 def finish(root, token, environment, *, comparison_run=None, tuning_mode=None):
     manifest, manifest_sha = _verified(root)
+    manual_mode = _manual_tuning_mode(root, manifest)
+    if manual_mode and tuning_mode not in (None, manual_mode):
+        raise ValueError("The manual profiling run used a different tuning mode")
+    tuning_mode = manual_mode or tuning_mode
     if not isinstance(token, dict) or token.get("manifest_sha256") != manifest_sha:
         raise ValueError("The worktree manifest changed after this run started")
     run_id = token.get("run_id")
@@ -955,7 +1140,7 @@ def main():
     seal_parser.add_argument("--proposal")
     seal_parser.add_argument("--comparison-run")
     seal_parser.add_argument("--input-shapes", type=Path)
-    for name in ("seal", "verify", "begin", "finish", "resume"):
+    for name in ("seal", "verify", "begin", "finish", "resume", "prepare-manual"):
         command = seal_parser if name == "seal" else commands.add_parser(name)
         command.add_argument("root", type=Path)
         if name == "finish":
@@ -997,6 +1182,8 @@ def main():
             result = {"archive": str(archive_round(args.root, replace=args.replace))}
         elif args.command == "begin":
             result = begin(args.root)
+        elif args.command == "prepare-manual":
+            result = prepare_manual(args.root)
         elif args.command == "resume":
             result = resume(args.root, args.run_id, args.tuning_mode)
         else:
