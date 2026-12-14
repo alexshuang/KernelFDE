@@ -163,7 +163,7 @@ class RunnerIntegrationTests(unittest.TestCase):
             [(name, sampling, call) for name, sampling, call, _ in self.dumps],
             [("decode_attention_fwd", "power_of_2", step) for step in (1, 2, 4)],
         )
-        self.assertEqual(len(list(self.dump_root.glob("inputs/*.pt"))), 3)
+        self.assertEqual(len(list(self.dump_root.glob("decode-*/inputs/decode_attention_fwd-*.pt"))), 3)
 
     def test_fa3_warns_and_runs_without_capture_for_a_triton_only_mapping(self):
         with self.prepare(backend="fa3", mappings=[TRITON_MAPPING]) as (argv, output, diagnostics):
@@ -189,7 +189,7 @@ class RunnerIntegrationTests(unittest.TestCase):
             runner.main(argv)
         self.assertEqual(self.calls, [(False, "prefill"), (True, "prefill")])
         self.assertEqual(self.dumps, [("permute_experts", "all", 1, ("prefill", 0, True))])
-        self.assertEqual(len(list(self.dump_root.glob("inputs/permute_experts-*.pt"))), 1)
+        self.assertEqual(len(list(self.dump_root.glob("prefill-*/inputs/permute_experts-*.pt"))), 1)
 
     def test_opt_out_takes_precedence_over_a_dump_target(self):
         with self.prepare(mappings=[TRITON_MAPPING], DUMP_INPUTS="0", DUMP_TARGET=MOE_TARGET) as (argv, _, _):

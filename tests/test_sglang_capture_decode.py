@@ -187,8 +187,8 @@ class TritonXCaptureTests(unittest.TestCase):
         self.assertEqual(self.sampler_calls, [(step, 0) for step in range(1023)])
         self.assertEqual(self.samples, [(2**exponent - 1, 0) for exponent in range(10)])
         self.assertEqual(sum(call[0] == "decode" for call in self.kernel_calls), (31 + 1023) * 10)
-        self.assertEqual(len(list(self.root.glob("inputs/decode_attention_fwd-*.pt"))), 11)
-        self.assertEqual({path.name for path in self.root.iterdir()}, {"inputs"})
+        self.assertEqual(len(list(self.root.glob("decode-*/inputs/decode_attention_fwd-*.pt"))), 10)
+        self.assertEqual(list(self.root.glob("inputs/decode_attention_fwd-*.pt")), [old])
         self.assertIn("Sampled decode step 511, batch 2, live KV length 4608", output.getvalue())
         self.assertIn("selected 10 decode calls and wrote 10 distinct inputs", output.getvalue())
         self.assertEqual(old.read_bytes(), b"old dump")
@@ -202,8 +202,8 @@ class TritonXCaptureTests(unittest.TestCase):
 
         self.assertEqual(self.samples, [(chunk, layer) for chunk in range(2) for layer in range(10)])
         self.assertEqual(self.sampler_calls, self.samples)
-        self.assertEqual(len(list(self.root.glob("inputs/extend_attention_fwd-*.pt"))), 20)
-        self.assertEqual({path.name for path in self.root.iterdir()}, {"inputs"})
+        self.assertEqual(len(list(self.root.glob("prefill-*/inputs/extend_attention_fwd-*.pt"))), 20)
+        self.assertFalse((self.root / "inputs").exists())
         self.assertIn("selected 20 prefill calls and wrote 20 distinct inputs", output.getvalue())
         self.assertEqual(output.getvalue().count("Sampled prefill 6656 query tokens, 2 active requests"), 1)
         self.assertEqual(output.getvalue().count("Sampled prefill 2560 query tokens, 1 active requests"), 1)
@@ -222,7 +222,8 @@ class TritonXCaptureTests(unittest.TestCase):
 
     def test_preexisting_target_files_are_never_reported_as_new_captures(self):
         with self.capturing("decode", output_len=5) as output:
-            inputs = self.root / "inputs"
+            run_dir, = self.root.glob("decode-*")
+            inputs = run_dir / "inputs"
             inputs.mkdir(exist_ok=True)
             cached = inputs / "decode_attention_fwd-1.pt"
             unrelated = inputs / "decode_attention_fwd-unrelated.pt"
@@ -243,22 +244,39 @@ class TritonXCaptureTests(unittest.TestCase):
         self.assertEqual(unrelated.read_bytes(), b"existing dump of a different signature")
         self.assert_hooks_restored()
 
-    def test_second_run_reuses_matching_files_from_the_first_run(self):
+    def test_all_preexisting_target_files_in_the_current_run_report_zero_new_captures(self):
+        with self.capturing("decode", output_len=2) as output:
+            run_dir, = self.root.glob("decode-*")
+            inputs = run_dir / "inputs"
+            inputs.mkdir(exist_ok=True)
+            cached = inputs / "decode_attention_fwd-1.pt"
+            cached.write_bytes(b"existing dump of sample 1")
+            self.bench.latency_test_run_once(2, profile=True, profile_stage="decode")
+
+        self.assertEqual(self.samples, [(0, 0)])
+        self.assertIn("selected 1 decode calls and wrote 0 distinct inputs", output.getvalue())
+        self.assertNotIn("Captured TritonX input dump ", output.getvalue())
+        self.assertEqual(cached.read_bytes(), b"existing dump of sample 1")
+        self.assert_hooks_restored()
+
+    def test_second_run_has_its_own_capture_directory(self):
         with self.capturing("decode", output_len=2) as first_output:
             self.bench.latency_test_run_once(2, profile=True, profile_stage="decode")
-        cached = self.root / "inputs" / "decode_attention_fwd-1.pt"
-        first_bytes = cached.read_bytes()
+        first_capture, = self.root.glob("decode-*/inputs/decode_attention_fwd-1.pt")
+        first_capture.write_bytes(b"existing dump from first invocation")
 
         with self.capturing("decode", output_len=2) as second_output:
             self.bench.latency_test_run_once(2, profile=True, profile_stage="decode")
 
+        second_capture, = set(self.root.glob("decode-*/inputs/decode_attention_fwd-1.pt")) - {first_capture}
         self.assertEqual(self.samples, [(0, 0), (0, 0)])
         self.assertIn("selected 1 decode calls and wrote 1 distinct inputs", first_output.getvalue())
-        self.assertIn("selected 1 decode calls and wrote 0 distinct inputs", second_output.getvalue())
-        self.assertNotIn("Captured TritonX input dump ", second_output.getvalue())
-        self.assertEqual(cached.read_bytes(), first_bytes)
-        self.assertEqual(list(self.root.glob("inputs/*.pt")), [cached])
-        self.assertEqual({path.name for path in self.root.iterdir()}, {"inputs"})
+        self.assertIn("selected 1 decode calls and wrote 1 distinct inputs", second_output.getvalue())
+        self.assertIn(f"Captured TritonX input dump {second_capture}", second_output.getvalue())
+        self.assertNotIn(f"Captured TritonX input dump {first_capture}", second_output.getvalue())
+        self.assertEqual(first_capture.read_bytes(), b"existing dump from first invocation")
+        self.assertEqual(second_capture.read_bytes(), b"test-only input data")
+        self.assertFalse((self.root / "inputs").exists())
         self.assert_hooks_restored()
 
     def test_existing_tritonx_wrapper_does_not_dump_warmup_or_extra_decode_calls(self):
@@ -282,22 +300,23 @@ class TritonXCaptureTests(unittest.TestCase):
         self.assertEqual(self.sampler_calls, [(step, 0) for step in range(1023)])
         self.assertEqual(self.samples, [(2**exponent - 1, 0) for exponent in range(10)])
         self.assertEqual(sum(call[0] == "decode" for call in self.kernel_calls), (31 + 1023) * 10)
-        self.assertEqual(len(list(self.root.glob("inputs/decode_attention_fwd-*.pt"))), 10)
+        self.assertEqual(len(list(self.root.glob("decode-*/inputs/decode_attention_fwd-*.pt"))), 10)
+        self.assertFalse((self.root / "inputs").exists())
         self.assertIn("selected 10 decode calls and wrote 10 distinct inputs", output.getvalue())
         self.assert_hooks_restored()
 
-    def test_unrelated_operator_files_in_shared_dump_directory_are_not_counted(self):
-        outside = self.dump_inputs(self.custom_attention)
+    def test_dump_outside_the_measured_forward_stays_in_the_root(self):
+        outside = self.dump_inputs(self.decode_attention_fwd)
         with self.capturing("decode", output_len=5) as output:
             self.layer = (-1, 0)
-            outside(self.q, step=-1)
+            outside(self.q, self.kv, self.kv, FakeIndptr([0, 1, 2]))
             self.bench.latency_test_run_once(5, profile=True, profile_stage="decode")
 
-        unrelated = self.root / "inputs" / "custom_attention-1.pt"
-        self.assertEqual(unrelated.read_bytes(), b"test-only input data")
-        self.assertEqual(len(list(self.root.glob("inputs/decode_attention_fwd-*.pt"))), 3)
+        outside_capture, = self.root.glob("inputs/decode_attention_fwd-*.pt")
+        self.assertEqual(outside_capture.read_bytes(), b"test-only input data")
+        self.assertEqual(len(list(self.root.glob("decode-*/inputs/decode_attention_fwd-*.pt"))), 3)
         self.assertIn("selected 3 decode calls and wrote 3 distinct inputs", output.getvalue())
-        self.assertNotIn(f"Captured TritonX input dump {unrelated}", output.getvalue())
+        self.assertNotIn(f"Captured TritonX input dump {outside_capture}", output.getvalue())
         self.assert_hooks_restored()
 
     def test_rejects_sampler_that_ignores_power_of_two_keyword(self):
@@ -317,7 +336,7 @@ class TritonXCaptureTests(unittest.TestCase):
 
         self.assertEqual(self.kernel_imports, ["pkg.custom"])
         self.assertEqual(self.samples, [(step, layer) for step in range(2) for layer in range(10)])
-        self.assertEqual(len(list(self.root.glob("inputs/custom_attention-*.pt"))), 20)
+        self.assertEqual(len(list(self.root.glob("decode-*/inputs/custom_attention-*.pt"))), 20)
         self.assertIn("x shape (2, 4, 8) dtype bf16", output.getvalue())
         self.assert_hooks_restored()
 
@@ -341,19 +360,10 @@ class TritonXCaptureTests(unittest.TestCase):
         self.assertEqual([layer for operation, layer in self.samples_by_function if operation is gate], [(0, 0), (1, 0), (3, 0)])
         self.assertEqual([layer for operation, layer in self.samples_by_function if operation is down],
                          [(step, layer) for step in range(4) for layer in range(10)])
-        gate_dumps = sorted(self.root.glob("pkg.gate.launch/inputs/launch-*.pt"))
-        down_dumps = sorted(self.root.glob("pkg.down.launch/inputs/launch-*.pt"))
-        self.assertEqual(len(gate_dumps), 3)
-        self.assertEqual(len(down_dumps), 40)
-
-        with self.capturing("decode", output_len=5, targets=targets[::-1]) as reordered:
-            self.bench.latency_test_run_once(5, profile=True, profile_stage="decode")
-
-        self.assertIn("wrote 0 distinct inputs for pkg.gate:launch", reordered.getvalue())
-        self.assertIn("wrote 0 distinct inputs for pkg.down:launch", reordered.getvalue())
-        self.assertEqual(gate_dumps, sorted(self.root.glob("pkg.gate.launch/inputs/launch-*.pt")))
-        self.assertEqual(down_dumps, sorted(self.root.glob("pkg.down.launch/inputs/launch-*.pt")))
-        self.assertEqual({path.name for path in self.root.iterdir()}, {"pkg.gate.launch", "pkg.down.launch"})
+        run_dir, = self.root.glob("decode-*")
+        self.assertEqual(len(list(run_dir.glob("1-launch/inputs/launch-*.pt"))), 3)
+        self.assertEqual(len(list(run_dir.glob("2-launch/inputs/launch-*.pt"))), 40)
+        self.assertFalse((run_dir / "inputs").exists())
         self.assertIs(self.modules["pkg.gate"].launch, gate)
         self.assertIs(self.modules["pkg.down"].launch, down)
         self.assert_hooks_restored()

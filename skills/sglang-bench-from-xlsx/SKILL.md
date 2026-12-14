@@ -44,7 +44,7 @@ wrapper 在 SGLang 初始化前对本次配置的入口安装 `tritonx.dump_inpu
 
 如果选中入口已经带有 TritonX 装饰器，wrapper 用 `dump=False` 跳过原有采集。运行日志会打印本次目标、采样方式和目录。`Benchmark ...` 之前的 warmup 不应在该目录产生目标输入。`OUTPUT_LEN=1024` 的 decode 二次幂采样选中 10 步，按输入签名去重后实际文件数可能更少。`Captured TritonX input dump` 只列本次新增的文件。
 
-用 `TRITON_DUMP_DIR` 指定采集根目录。每次运行的原始 `inputs/<op>-<hash>.pt` 可交给提取算子和优化算子技能。保留各入口的文件名和原始字节。浮点内容以 TritonX 可回放的重建描述保存。 [回放输入记录](../standalone-triton-op/references/recorded-inputs.md)
+用 `TRITON_DUMP_DIR` 指定采集根目录。`prefill_shape.sh` 每次在 `prefill-*/inputs/` 写入 `.pt`，`decode_shape.sh` 每次在 `decode-*/inputs/` 写入 `.pt`。输入签名在本次运行的目录内去重。提取算子和优化算子技能可以读取这些原始文件。浮点内容以 TritonX 可回放的重建描述保存。 [回放输入记录](../standalone-triton-op/references/recorded-inputs.md)
 
 ## 验收
 
