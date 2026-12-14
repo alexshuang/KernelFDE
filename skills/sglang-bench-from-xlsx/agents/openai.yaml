@@ -1,4 +1,4 @@
 interface:
   display_name: "从 Excel 生成 SGLang 复现脚本"
-  short_description: "提取模型参数与 attention 输入，并为每个阶段生成采样脚本"
-  default_prompt: "使用 $sglang-bench-from-xlsx 解析所附 Excel，列出每张表的 attention 输入，并生成对应的 SGLang 复现脚本。"
+  short_description: "从 Excel 生成 Triton 和 FA3 benchmark，按请求采集算子输入"
+  default_prompt: "使用 $sglang-bench-from-xlsx 解析所附 Excel，并为每个阶段生成支持分块 prefill 的 SGLang 脚本。仅按请求配置算子输入采集。"

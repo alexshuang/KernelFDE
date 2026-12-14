@@ -43,7 +43,13 @@ Usage: sh SCRIPT [ATTENTION_BACKEND]
 Optional environment overrides:
   MODEL_PATH, TARGET, DTYPE, KV_CACHE_DTYPE, TP, MEM_FRACTION_STATIC
   BATCH_SIZE, INPUT_LEN, OUTPUT_LEN, PAGE_SIZE, PROFILE_START_STEP
-  PYTHON, HIP_VISIBLE_DEVICES, SGLANG_TORCH_PROFILER_DIR
+  LOAD_FORMAT (default dummy; auto loads checkpoint weights)
+  PREFILL_CHUNK_TOKENS (aggregate new tokens per forward; 0 disables chunking)
+  DUMP_INPUTS (auto selects configured targets; 0 disables, 1 requires capture)
+  DUMP_TARGET (explicit runtime override, module:function[,power_of_2])
+  TRITON_DUMP_DIR (capture root, default ./tritonx_dump)
+  MAX_TOTAL_TOKENS, MAX_MAMBA_CACHE_SIZE (optional SGLang capacity limits)
+  PYTHON, HIP_VISIBLE_DEVICES, CUDA_VISIBLE_DEVICES, SGLANG_TORCH_PROFILER_DIR
 USAGE
     exit 0
 fi
@@ -59,8 +65,43 @@ batch=$(positive_decimal "${BATCH_SIZE:-$BATCH_DEFAULT}" BATCH_SIZE)
 input=$(positive_decimal "${INPUT_LEN:-$INPUT_DEFAULT}" INPUT_LEN)
 output=$(positive_decimal "${OUTPUT_LEN:-$OUTPUT_DEFAULT}" OUTPUT_LEN)
 memory_fraction=${MEM_FRACTION_STATIC:-$MEM_FRACTION_DEFAULT}
-page=${PAGE_SIZE:-$PAGE_DEFAULT}
+page=$(positive_decimal "${PAGE_SIZE:-$PAGE_DEFAULT}" PAGE_SIZE)
+page_source=$PAGE_SOURCE
+if [ -n "${PAGE_SIZE:-}" ]; then
+    page_source='runtime override (PAGE_SIZE)'
+fi
 python=${PYTHON:-python3}
+load_format=${LOAD_FORMAT:-$LOAD_FORMAT_DEFAULT}
+chunk=$(decimal "${PREFILL_CHUNK_TOKENS:-${PREFILL_TOKENS_DEFAULT:-0}}" PREFILL_CHUNK_TOKENS)
+dump=${DUMP_INPUTS:-auto}
+max_total_tokens=$(decimal "${MAX_TOTAL_TOKENS:-0}" MAX_TOTAL_TOKENS)
+max_mamba_cache=$(decimal "${MAX_MAMBA_CACHE_SIZE:-0}" MAX_MAMBA_CACHE_SIZE)
+
+case $dump in
+    auto|0|1) ;;
+    *) fail "DUMP_INPUTS must be auto, 0, or 1." ;;
+esac
+use_runner=0
+if [ "$chunk" -gt 0 ]; then
+    [ "$tp" = 1 ] || fail "Chunked prefill requires TP=1. Set PREFILL_CHUNK_TOKENS=0 for native multi-TP benchmarking."
+    use_runner=1
+fi
+if [ "$dump" != 0 ]; then
+    if [ "$dump" = 1 ] || [ "$DUMP_TARGETS_DEFAULT" != '[]' ] || [ -n "${DUMP_TARGET:-}" ]; then
+        use_runner=1
+    fi
+fi
+
+if [ "$use_runner" = 1 ]; then
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    runner=$script_dir/bench_one_batch_runner.py
+    [ -f "$runner" ] || fail "Place the generated Python wrapper files beside this script ($script_dir)."
+fi
+if [ "$chunk" -eq 0 ] || [ "$chunk" != "${PREFILL_TOKENS_DEFAULT:-0}" ] ||
+   [ "$batch" != "$BATCH_DEFAULT" ] || [ "$input" != "$INPUT_DEFAULT" ]; then
+    EXPECTED_PREFILL_FULL=
+    EXPECTED_PREFILL_REMAINDER=
+fi
 
 case $memory_fraction in
     ''|*[!0123456789.]*) fail "MEM_FRACTION_STATIC must be a decimal in (0, 1]." ;;
@@ -68,9 +109,6 @@ esac
 if ! LC_ALL=C awk -v ratio="$memory_fraction" \
     'BEGIN { exit !(ratio ~ /^([0-9]+([.][0-9]+)?|[.][0-9]+)$/ && ratio > 0 && ratio <= 1) }'; then
     fail "MEM_FRACTION_STATIC must be a decimal in (0, 1]."
-fi
-if [ -n "$page" ]; then
-    page=$(positive_decimal "$page" PAGE_SIZE)
 fi
 case $STAGE in
     decode)
@@ -84,27 +122,30 @@ case $PROFILE_PREFIX in
     ''|.|..|*[!a-zA-Z0-9_.-]*) fail "Invalid trace filename prefix." ;;
 esac
 
-if [ "$tp" = 1 ] && [ "${HIP_VISIBLE_DEVICES+x}" != x ]; then
+if [ "$tp" = 1 ] && [ -z "${HIP_VISIBLE_DEVICES+x}${CUDA_VISIBLE_DEVICES+x}" ]; then
     export HIP_VISIBLE_DEVICES=0
+    export CUDA_VISIBLE_DEVICES=0
 fi
 
 command -v "$python" >/dev/null 2>&1 || fail "Python executable $python was not found. Set PYTHON to its path."
-if bench_help=$("$python" -m sglang.benchmark.one_batch --help 2>&1); then
-    module=sglang.benchmark.one_batch
-else
-    new_module_error=$bench_help
-    if bench_help=$("$python" -m sglang.bench_one_batch --help 2>&1); then
-        module=sglang.bench_one_batch
-    else
-        printf '%s\n%s\n%s\n%s\n' \
-            'sglang.benchmark.one_batch --help failed' "$new_module_error" \
-            'sglang.bench_one_batch --help failed' "$bench_help" >&2
-        fail "Activate the target SGLang environment or set PYTHON to its interpreter."
+module=
+probe_errors=
+for candidate in sglang.benchmark.model_batch sglang.benchmark.one_batch sglang.bench_one_batch; do
+    if bench_help=$("$python" -m "$candidate" --help 2>&1); then
+        module=$candidate
+        break
     fi
+    probe_errors="$probe_errors
+$candidate --help failed:
+$bench_help"
+done
+if [ -z "$module" ]; then
+    printf '%s\n' "$probe_errors" >&2
+    fail "Activate the target SGLang environment or set PYTHON to its interpreter."
 fi
 
 for flag in --model-path --batch-size --input-len --output-len --mem-fraction-static \
-    --profile --profile-stage --profile-record-shapes; do
+    --profile --profile-stage --profile-record-shapes --page-size --load-format; do
     require_flag "$flag"
 done
 
@@ -126,6 +167,7 @@ fi
 
 set -- --model-path "$model" "$tp_flag" "$tp" --mem-fraction-static "$memory_fraction" \
     --batch-size "$batch" --input-len "$input" --output-len "$output" \
+    --page-size "$page" --load-format "$load_format" \
     --profile --profile-stage "$STAGE" --profile-record-shapes
 
 if supports --cuda-graph-backend-decode && supports --cuda-graph-backend-prefill; then
@@ -151,13 +193,17 @@ if [ -n "$kv_dtype" ]; then
     require_flag --kv-cache-dtype
     set -- "$@" --kv-cache-dtype "$kv_dtype"
 fi
-if [ -n "$page" ]; then
-    require_flag --page-size
-    set -- "$@" --page-size "$page"
-fi
 if [ "$DISABLE_RADIX" = 1 ]; then
     require_flag --disable-radix-cache
     set -- "$@" --disable-radix-cache
+fi
+if [ "$max_total_tokens" -gt 0 ]; then
+    require_flag --max-total-tokens
+    set -- "$@" --max-total-tokens "$max_total_tokens"
+fi
+if [ "$max_mamba_cache" -gt 0 ]; then
+    require_flag --max-mamba-cache-size
+    set -- "$@" --max-mamba-cache-size "$max_mamba_cache"
 fi
 if [ "$STAGE" = decode ]; then
     require_flag --profile-start-step
@@ -185,9 +231,24 @@ if supports --result-filename; then
     set -- "$@" --result-filename "$trace_dir/$trace_prefix.results.jsonl"
 fi
 
-printf 'Running %s with profile stage %s\n' "$module" "$STAGE"
+printf 'Running %s with profile stage %s and attention backend %s\n' "$module" "$STAGE" "$target"
 printf 'Trace directory %s\n' "$trace_dir"
-if "$python" -m "$module" "$@"; then
+printf 'Requested page size %s (%s)\n' "$page" "$page_source"
+printf 'Load format %s, prefill chunk budget %s, input capture %s\n' "$load_format" "$chunk" "$dump"
+
+run_bench() {
+    if [ "$use_runner" = 1 ]; then
+        PREFILL_CHUNK_TOKENS="$chunk" BENCH_TP="$tp" DUMP_INPUTS="$dump" \
+        BENCH_DUMP_TARGETS="$DUMP_TARGETS_DEFAULT" \
+        EXPECTED_PREFILL_FULL="$EXPECTED_PREFILL_FULL" \
+        EXPECTED_PREFILL_REMAINDER="$EXPECTED_PREFILL_REMAINDER" \
+        TRITON_DUMP_DIR="${TRITON_DUMP_DIR:-$PWD/tritonx_dump}" \
+            "$python" "$runner" "$module" "$STAGE" "$target" "$@"
+    else
+        "$python" -m "$module" "$@"
+    fi
+}
+if run_bench "$@"; then
     for trace in "$trace_dir/$trace_prefix"*.trace.json.gz "$trace_dir/$trace_prefix"*.trace.json; do
         if [ -s "$trace" ]; then
             printf 'Trace saved to %s\n' "$trace"
