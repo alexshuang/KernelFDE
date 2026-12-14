@@ -15,7 +15,8 @@ from zipfile import ZipFile
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/kernel-optimize/scripts"
 sys.path.insert(0, str(SCRIPTS))
-from build_round import build_next_round, inspect_round, workspace
+from build_round import OPTIMIZATION_LOG, build_next_round, inspect_round, workspace
+from optimization_log import append
 import run_round
 
 
@@ -136,6 +137,19 @@ class PhaseRoundTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             run_round.run_round(root)
         return run_round.write_round_zip(root, root / f"{root.name}-return.zip"), profiled
+
+    def test_first_round_rejects_an_existing_journal_for_another_operator(self):
+        self.write_spec(self.source, [("faster", 2)])
+        journal = self.out / OPTIMIZATION_LOG
+        append(journal, {"type": "analysis", "operator": "project.operator.compute",
+                         "build_sha256": "a" * 64, "text": "Existing operator evidence"})
+        before = {path.name: path.read_bytes() for path in self.out.iterdir()}
+
+        with self.assertRaisesRegex(ValueError, r"belongs to 'project\.operator\.compute'.*'example'"):
+            build_next_round(self.source, self.spec, self.out, stamp="20261209110000")
+
+        self.config_check.assert_not_called()
+        self.assertEqual({path.name: path.read_bytes() for path in self.out.iterdir()}, before)
 
     def test_selects_fastest_and_replays_other_winners_in_new_round(self):
         self.write_spec(self.source, [

@@ -3,8 +3,10 @@ import os
 from pathlib import Path
 import stat
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 
@@ -18,18 +20,21 @@ class BuildRoundTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.baseline = self.root / "source"
-        self.baseline.mkdir()
-        (self.baseline / "inputs").mkdir()
         self.pt_name = "inputs/example-01234567abcd.pt"
-        (self.baseline / self.pt_name).write_bytes(b"recorded input")
-        for name in ("one", "two"):
-            (self.baseline / f"{name}.py").write_bytes(b"x = 1\n")
-        (self.baseline / "prof.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
-        workspace.seal(self.baseline, operator="example", entry="compute", pt=self.pt_name,
-                       code=["one.py", "two.py"], runtime=["prof.sh"])
+        self.baseline = self.seal_source("source", "example")
         self.start_commit = workspace._head(self.baseline)
         self.manifest = (self.baseline / workspace.MANIFEST).read_bytes()
+
+    def seal_source(self, name, operator):
+        source = self.root / name
+        (source / "inputs").mkdir(parents=True)
+        (source / self.pt_name).write_bytes(b"recorded input")
+        for name in ("one", "two"):
+            (source / f"{name}.py").write_bytes(b"x = 1\n")
+        (source / "prof.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
+        workspace.seal(source, operator=operator, entry="compute", pt=self.pt_name,
+                       code=["one.py", "two.py"], runtime=["prof.sh"])
+        return source
 
     def patch(self, name, value):
         (self.baseline / f"{name}.py").write_bytes(f"x = {value}\n".encode())
@@ -140,6 +145,69 @@ class BuildRoundTests(unittest.TestCase):
         self.assertEqual(workspace._head(next_baseline), workspace._head(combined))
         self.assertEqual(workspace.load_verified(combined)["proposal_id"], "combined")
         self.assertEqual(len(list(parent.iterdir())), 2)
+
+    def test_output_parent_keeps_its_operator_with_or_without_expanded_delivery(self):
+        change = self.patch("one", 2)
+        spec = self.spec([dict(name="one", proposal_id="one", text="Change one", patch=change.name)])
+        parent = self.root / "existing-operator"
+        first = build_round(self.baseline, spec, parent, stamp="20261207165000")
+        other = self.seal_source("other-source", "project.operator.compute")
+
+        def snapshot():
+            return {path.relative_to(parent): path.read_bytes() for path in parent.rglob("*") if path.is_file()}
+
+        original_delivery = Path(first["directory"])
+        for archive_only in (False, True):
+            with self.subTest(archive_only=archive_only):
+                if archive_only:
+                    original_delivery.rename(self.root / original_delivery.name)
+                before = snapshot()
+                with self.assertRaisesRegex(ValueError, r"belongs to 'example'.*'project\.operator\.compute'"):
+                    build_round(other, spec, parent, stamp="20261207165100")
+                self.assertEqual(snapshot(), before)
+                self.assertEqual(sorted(item.name for item in parent.iterdir()),
+                                 sorted({path.parts[0] for path in before}))
+
+        repeat = build_round(self.baseline, spec, parent, stamp="20261207165100")
+        separate = build_round(other, spec, self.root / "new-operator", stamp="20261207165100")
+        self.assertEqual(repeat["baseline"]["operator"], "example")
+        self.assertEqual(separate["baseline"]["operator"], "project.operator.compute")
+        self.assertEqual(repeat["baseline"]["entry"], separate["baseline"]["entry"])
+
+    def test_return_tar_on_its_own_protects_the_output_operator(self):
+        change = self.patch("one", 2)
+        spec = self.spec([dict(name="one", proposal_id="one", text="Change one", patch=change.name)])
+        parent = self.root / "tar-operator"
+        parent.mkdir()
+        round_name = "01234567abcd-20261207165000"
+        archive = parent / f"{round_name}-return.tar.gz"
+        with tarfile.open(archive, "w:gz") as returned:
+            returned.add(self.baseline / workspace.MANIFEST, f"{round_name}/baseline/{workspace.MANIFEST}")
+            returned.add(self.baseline / self.pt_name, f"{round_name}/baseline/{self.pt_name}")
+        before = archive.read_bytes()
+        other = self.seal_source("other-source", "project.operator.compute")
+
+        with (patch.object(tarfile.TarFile, "extractall", side_effect=AssertionError("No extraction")),
+              patch.object(tarfile.TarFile, "extract", side_effect=AssertionError("No extraction"))):
+            with self.assertRaisesRegex(ValueError, r"belongs to 'example'.*'project\.operator\.compute'"):
+                build_round(other, spec, parent, stamp="20261207165100")
+        self.assertEqual(list(parent.iterdir()), [archive])
+        self.assertEqual(archive.read_bytes(), before)
+
+    def test_round_rechecks_the_staged_operator_before_publication(self):
+        change = self.patch("one", 2)
+        spec = self.spec([dict(name="one", proposal_id="one", text="Change one", patch=change.name)])
+        other = self.seal_source("replacement-source", "project.operator.compute")
+        parent = self.root / "output"
+        copy_baseline = workspace.copy_baseline
+
+        def copy_replaced_source(_source, destination, *, standalone):
+            return copy_baseline(other, destination, standalone=standalone)
+
+        with patch.object(workspace, "copy_baseline", side_effect=copy_replaced_source):
+            with self.assertRaisesRegex(ValueError, r"belongs to 'project\.operator\.compute'.*'example'"):
+                build_round(self.baseline, spec, parent, stamp="20261207165000")
+        self.assertEqual(list(parent.iterdir()), [])
 
     def test_invalid_patch_leaves_no_published_round(self):
         addition = self.root / "bad.patch"
