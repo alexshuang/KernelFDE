@@ -40,6 +40,7 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 | 技能 | 输入与交付 |
 |---|---|
 | [提取算子](skills/standalone-triton-op/SKILL.md) | 从源码提取独立算子，生成 benchmark、autotune 和回放脚本。有原始 PT 时生成可在 HCU 上运行的 profiling 目录。 |
+| [从 Excel 生成 SGLang 复现脚本](skills/sglang-bench-from-xlsx/SKILL.md) | 提取模型参数和 attention 输入的 shape、dtype，为每个 prefill 或 decode 工作表生成 `bench_one_batch` 脚本。 |
 | [优化算子](skills/kernel-optimize/SKILL.md) | GPU kernel 优化入口。按设备与工具链选择分析资料，提出候选，维护逐轮日志和复测。 |
 | [HCU Triton 优化技能](skills/hcu-triton-optimization/SKILL.md) | 提供 HCU Triton 的 codegen 与性能诊断方法，在 [参考索引](skills/hcu-triton-optimization/references/index.md) 积累具体算子与算子族的经验。 |
 
@@ -53,3 +54,16 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 算子目录中的 `优化日志.md` 使用「分析」和「优化」条目。分析记录耗时、可比收益、瓶颈和建议。优化记录实际改动、候选提交的短 SHA 和相对项目根目录的候选路径。日志工具将用于检索和关联的事件保存到同目录的 `优化日志.events.json`。
 
 维护生成逻辑时改 `skills/` 下的程序和模板，`output/` 保存运行结果、日志与生成的交付包。已有目录用 `render_profiling.py prepare` 在新工作区更新脚本和校验清单。HCU Triton profiling 需要 Git、Python、HCU Triton、PyTorch、tritonx、Bash、xprof、xcu 和 `opt_config_cli`。 [profiling 交接清单](skills/standalone-triton-op/references/profile-workspace.md) · [算子优化工作流](skills/kernel-optimize/references/workflow.md)
+
+## CI 与本地测试
+
+分支 push 和 PR 会在 Ubuntu CPU runner 上检查技能文档，并用 Python 3.12 和 3.14 运行测试。设备侧的数值校验和性能测量继续在隔离的 HCU 环境中人工复测。
+
+在安装了 Python、Git 和 Bash 的环境中，从仓库根目录运行以下命令。知识检查可加 `--base` 并传入基准 Git 提交，复跑 CI 的跨算子变更检查。
+
+```sh
+python -B tools/check_skill_knowledge.py
+python -B -m unittest discover -s tests -v
+```
+
+新增 HCU Triton 算子时，用包含项目和模块的入口全名作为算子标识。以该标识生成 profiling manifest，使用独立的 `output/optimization/<算子标识>/`，再新建专用 `SKILL.md` 并向索引追加条目。新增算子和维护既有算子的经验使用不同的 PR。直接 push 时分开推送这两类变更。 [知识索引](skills/hcu-triton-optimization/references/index.md)

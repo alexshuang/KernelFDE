@@ -13,6 +13,8 @@ import re
 import shlex
 import shutil
 import sys
+import tarfile
+from zipfile import BadZipFile, ZipFile
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -21,6 +23,7 @@ import profile_workspace as workspace
 
 
 INTEGRATION_CONTROL = "normalize-only-control"
+OPTIMIZATION_LOG = "优化日志.md"
 
 
 DECODE_MATRIX_README = """
@@ -235,41 +238,25 @@ def build_round(base: Path, spec: Path, output_parent: Path, *, stamp: str | Non
     output_parent = output_parent.resolve()
     if base.resolve() in (output_parent, *output_parent.parents):
         raise ValueError("The round output must be outside the input profiling workspace")
-    output_parent.mkdir(parents=True, exist_ok=True)
     output = output_parent / _round_name(original["pt_path"], stamp)
     archive = output.with_name(output.name + ".zip")
-    lock = output.with_name(f".{output.name}.round.lock")
-    with workspace._exclusive(lock):
-        for target in (output, archive):
-            if workspace._exists(target):
-                raise FileExistsError(target)
-        with workspace._stage_candidate(output_parent) as scratch:
-            root = scratch / output.name
-            baseline = root / "baseline"
-            candidates = root / "candidates"
-            base_manifest = workspace.copy_baseline(base, baseline, standalone=True)
-            allowed = set(workspace._source_paths(base_manifest))
-            results = {}
-            for plan in plans:
-                manifest = _apply_candidate(baseline, candidates / plan.name, plan, comparison, allowed)
-                results[plan.name] = {"manifest": manifest, "commits": [manifest["git_commit"]]}
-            if combined is not None:
-                manifest, commits = _build_combined(baseline, candidates, plans, combined, comparison, scratch)
-                results["full_opts"] = {"manifest": manifest, "commits": commits}
-            shutil.copyfile(SCRIPTS / "run_round.py", root / "run_round.py")
-            shutil.copyfile(SCRIPTS / "hbm_bandwidth.py", root / "hbm_bandwidth.py")
-            if base_manifest["operator"] == "decode_attention_fwd" and "fixed-profile-matrix" in results:
-                shutil.copyfile(SCRIPTS / "check_decode_attention.py", root / "check_decode_attention.py")
-            _write_readme(root, base_manifest["operator"], results)
-            staged_archive = workspace.archive_round(root)
-            if workspace._exists(output) or workspace._exists(archive):
-                raise FileExistsError(f"The round destination was claimed during generation: {output}")
-            root.rename(output)
-            try:
-                workspace._publish_file(staged_archive, archive)
-            except OSError:
-                output.rename(root)
-                raise
+    with _phase_delivery(output_parent, output.name, original["operator"]) as root:
+        baseline = root / "baseline"
+        candidates = root / "candidates"
+        base_manifest = workspace.copy_baseline(base, baseline, standalone=True)
+        allowed = set(workspace._source_paths(base_manifest))
+        results = {}
+        for plan in plans:
+            manifest = _apply_candidate(baseline, candidates / plan.name, plan, comparison, allowed)
+            results[plan.name] = {"manifest": manifest, "commits": [manifest["git_commit"]]}
+        if combined is not None:
+            manifest, commits = _build_combined(baseline, candidates, plans, combined, comparison, root.parent)
+            results["full_opts"] = {"manifest": manifest, "commits": commits}
+        shutil.copyfile(SCRIPTS / "run_round.py", root / "run_round.py")
+        shutil.copyfile(SCRIPTS / "hbm_bandwidth.py", root / "hbm_bandwidth.py")
+        if base_manifest["operator"] == "decode_attention_fwd" and "fixed-profile-matrix" in results:
+            shutil.copyfile(SCRIPTS / "check_decode_attention.py", root / "check_decode_attention.py")
+        _write_readme(root, base_manifest["operator"], results)
     return {"directory": str(output), "archive": str(archive), "baseline": base_manifest, "candidates": results}
 
 
@@ -356,18 +343,76 @@ def _record_manifest(case: Path, manifest: dict) -> dict:
     return manifest
 
 
+def _require_delivery_operator(record: object, source: str, operator: str) -> None:
+    observed = record.get("operator") if isinstance(record, dict) else None
+    workspace._require_string(observed, f"Operator in {source}")
+    if observed != operator:
+        raise ValueError(f"Output operator mismatch: {source} belongs to {observed!r}, incoming operator is {operator!r}")
+
+
+def _check_output_operator(parent: Path, log: Path, operator: str) -> None:
+    from optimization_log import _read_journal, _sidecar
+
+    for journal_file in (log, _sidecar(log)):
+        if workspace._exists(journal_file):
+            workspace._regular_file(parent, journal_file.name)
+    events, _ = _read_journal(log)
+    if events:
+        _require_delivery_operator(events[0], str(log), operator)
+
+    manifests = (f"baseline/{workspace.MANIFEST}", f"final/{workspace.MANIFEST}")
+    for delivery in sorted(parent.iterdir()):
+        if delivery.is_dir():
+            for relative in manifests:
+                manifest = delivery / relative
+                if workspace._exists(manifest):
+                    record = _read_object(workspace._regular_file(delivery, relative))
+                    _require_delivery_operator(record, str(manifest), operator)
+        elif re.fullmatch(r".+-[0-9]{14}(?:-(?:candidates|final|round|return))?\.zip", delivery.name, re.I):
+            try:
+                with ZipFile(workspace._regular_file(parent, delivery.name)) as archive:
+                    for member in archive.infolist():
+                        relative = member.filename.partition("/")[2]
+                        if member.filename in manifests or relative in manifests:
+                            record = json.loads(archive.read(member))
+                            _require_delivery_operator(record, f"{delivery}:{member.filename}", operator)
+            except (BadZipFile, RuntimeError) as error:
+                raise ValueError(f"Cannot read operator from round archive: {delivery}") from error
+        elif re.fullmatch(r".+-[0-9]{14}-return\.tar\.gz", delivery.name, re.I):
+            try:
+                with tarfile.open(workspace._regular_file(parent, delivery.name), "r|gz") as archive:
+                    for member in archive:
+                        name = member.name.removeprefix("./")
+                        if name not in manifests and name.partition("/")[2] not in manifests:
+                            continue
+                        source = f"{delivery}:{member.name}"
+                        if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.issparse():
+                            raise ValueError(f"Expected a regular manifest: {source}")
+                        with archive.extractfile(member) as stream:
+                            _require_delivery_operator(json.load(stream), source, operator)
+                        break
+            except (tarfile.TarError, EOFError) as error:
+                raise ValueError(f"Cannot read operator from round archive: {delivery}") from error
+
+
 @contextmanager
-def _phase_delivery(parent: Path, name: str):
-    parent.mkdir(parents=True, exist_ok=True)
+def _phase_delivery(parent: Path, name: str, operator: str):
+    from optimization_log import _journal_lock
+
     output = parent / name
     archive = output.with_name(name + ".zip")
-    with workspace._exclusive(output.with_name(f".{name}.round.lock")):
+    log = parent / OPTIMIZATION_LOG
+    # Serialize the ownership check and publication across stamps and journal writers.
+    with _journal_lock(log):
+        _check_output_operator(parent, log, operator)
         if workspace._exists(output) or workspace._exists(archive):
             raise FileExistsError(f"The round destination is already present: {output}")
         with workspace._stage_candidate(parent) as scratch:
             staged = scratch / name
             staged.mkdir()
             yield staged
+            manifest = workspace._regular_file(staged, f"baseline/{workspace.MANIFEST}")
+            _require_delivery_operator(_read_object(manifest), str(manifest), operator)
             staged_archive = workspace.archive_round(staged)
             if workspace._exists(output) or workspace._exists(archive):
                 raise FileExistsError(f"The round destination was claimed during generation: {output}")
@@ -773,7 +818,7 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
         round_id = _next_round_name(manifest["pt_path"], stamp, previous)
         name = round_id
         config_source = base / (workspace.fixed_config_directory(manifest) if native_seed else "output/configs")
-        with _phase_delivery(output_parent, name) as staged:
+        with _phase_delivery(output_parent, name, manifest["operator"]) as staged:
             baseline = staged / "baseline"
             if manual_evidence is not None:
                 base_manifest = _seal_manual_source(base, baseline, manifest, manual_evidence["git_commit"])
@@ -868,7 +913,7 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
             _write_phase(staged, descriptor, checker)
         if promotion is not None or descriptor["carried_from"]:
             from optimization_log import record_promotion, record_replay_suggestions
-            log = output_parent / "优化日志.md"
+            log = output_parent / OPTIMIZATION_LOG
             if promotion is not None:
                 if {"manual", "manual_origin"} & promotion.keys():
                     detail = manual_summary["text"] if manual_summary is not None else None

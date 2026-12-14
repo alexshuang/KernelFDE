@@ -1,4 +1,6 @@
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -101,6 +103,23 @@ class SGLangBenchTests(unittest.TestCase):
         self.assertIn(b"STEP_DEFAULT=511\n", generated)
         self.assertIn(b"PROFILE_PREFIX=sglang_decode\n", generated)
         self.assertNotIn(b"\r\n", generated)
+
+    def test_generated_shell_scripts_pass_syntax_check(self):
+        shell = shutil.which("sh")
+        if os.name == "nt":
+            git = shutil.which("git")
+            shell = Path(git).parent.parent / "bin/sh.exe" if git else None
+        if not shell or not Path(shell).is_file():
+            self.skipTest("A POSIX shell is not available")
+
+        write_workbook(self.workbook, sample_sheets())
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for filename in ("预填充.sh", "解码.sh"):
+            with self.subTest(script=filename):
+                syntax = subprocess.run([str(shell), "-n", f"./{filename}"], cwd=self.output,
+                                        capture_output=True, encoding="utf-8", check=False)
+                self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
     def test_shape_dtype_count_mismatch_names_source_cells(self):
         write_workbook(self.workbook, sample_sheets("[BF16,FP8E4M3]"))

@@ -1,0 +1,49 @@
+name: Skill CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-tests:
+    name: CPU tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.14']
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Check skill documents and operator knowledge
+        if: matrix.python-version == '3.12'
+        shell: bash
+        env:
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            args+=(--base "$(git rev-parse HEAD^1)")
+          elif [[ -n "$PUSH_BASE" && "$PUSH_BASE" != 0000000000000000000000000000000000000000 ]]; then
+            if ! git cat-file -e "$PUSH_BASE^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$PUSH_BASE"
+            fi
+            args+=(--base "$PUSH_BASE")
+          elif base=$(git merge-base HEAD origin/main 2>/dev/null); then
+            args+=(--base "$base")
+          fi
+          python -B tools/check_skill_knowledge.py "${args[@]}"
+      - name: Run the test suite
+        run: python -B -m unittest discover -s tests -v
