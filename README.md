@@ -42,6 +42,7 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 | [提取算子](skills/standalone-triton-op/SKILL.md) | 从源码提取独立算子，生成 benchmark、autotune 和回放脚本。有原始 PT 时生成可在 HCU 上运行的 profiling 目录。 |
 | [从 Excel 生成 SGLang 复现脚本](skills/sglang-bench-from-xlsx/SKILL.md) | 提取模型参数和算子输入，生成支持 Triton、FA3、分块 prefill 和按需 TritonX 采集的脚本。 |
 | [优化算子](skills/kernel-optimize/SKILL.md) | GPU kernel 优化入口。按设备与工具链选择分析资料，提出候选，维护逐轮日志和复测。 |
+| [部署算子](skills/kernel-deploy/SKILL.md) | 从优化包首次发布或增量合并到算子库，生成独立 benchmark 用例、部署补丁和记录。首版支持 `decode_attention_fwd`。 |
 | [HCU Triton 优化技能](skills/hcu-triton-optimization/SKILL.md) | 提供 HCU Triton 的 codegen 与性能诊断方法，在 [参考索引](skills/hcu-triton-optimization/references/index.md) 积累具体算子与算子族的经验。 |
 
 优化 kernel 时，只需引用 `@skills/kernel-optimize/SKILL.md` 并给出源码或 profiling 目录。识别为 HCU Triton 后，入口会指示 Codex 读取 HCU Triton 优化技能和匹配的参考。已将技能部署到 Codex 可发现的位置时，可以直接使用 `$kernel-optimize`。

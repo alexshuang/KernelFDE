@@ -1,0 +1,4 @@
+interface:
+  display_name: "部署算子"
+  short_description: "将优化算子部署到目标库，合并用例与配置并检查新旧用例性能"
+  default_prompt: "使用 $kernel-deploy 将指定优化包部署到算子库，生成补丁并更新部署记录。"
