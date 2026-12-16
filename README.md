@@ -43,18 +43,30 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 | [从 Excel 生成 SGLang 复现脚本](skills/sglang-bench-from-xlsx/SKILL.md) | 提取模型参数和算子输入，生成支持 Triton、FA3、分块 prefill 和按需 TritonX 采集的脚本。 |
 | [优化算子](skills/kernel-optimize/SKILL.md) | GPU kernel 优化入口。按设备与工具链选择分析资料，提出候选，维护逐轮日志和复测。 |
 | [部署算子](skills/kernel-deploy/SKILL.md) | 从优化包首次发布或增量合并到算子库，生成独立 benchmark 用例、部署补丁和记录。首版支持 `decode_attention_fwd`。 |
-| [HCU Triton 优化技能](skills/hcu-triton-optimization/SKILL.md) | 提供 HCU Triton 的 codegen 与性能诊断方法，在 [参考索引](skills/hcu-triton-optimization/references/index.md) 积累具体算子与算子族的经验。 |
+| [HCU Triton 优化技能](skills/hcu-triton-optimization/SKILL.md) | 提供 HCU Triton 的 codegen 与性能诊断方法，通过[参考索引](skills/hcu-triton-optimization/references/index.md)查阅算子与算子族经验。 |
 
 优化 kernel 时，只需引用 `@skills/kernel-optimize/SKILL.md` 并给出源码或 profiling 目录。识别为 HCU Triton 后，入口会指示 Codex 读取 HCU Triton 优化技能和匹配的参考。已将技能部署到 Codex 可发现的位置时，可以直接使用 `$kernel-optimize`。
+
+### 常规优化
+
+默认只读 `skills/`。首次优化新算子、更换 PT、分析回传、自动或手动候选晋级、整理基线演进和总结结果都保持只读。没有专用技能时，继续依据源码和 profiling 优化。主机执行技能脚本用 `python -B`，避免在技能目录生成字节码缓存。
 
 1. 提取算子。提供源文件、入口符号和可用的 PT dump。已有独立算子包时，可从现有包生成 profiling 目录。
 2. 在 HCU 上用 `python prof_<stem>.py -p <hash>` 生成并运行单 PT 环境。仓库中的 [profiling 生成器](skills/standalone-triton-op/scripts/render_profiling.py) 提供共享 `prof.py` 和 `prof.sh` 模板。目录包含源码和脚本的 Git 提交、`inputs/` 和 `profile-manifest.json`。`xcu stats` 导出的 kernel metrics 展平到 `output/`，同时保留可用的派发耗时表和导出记录。 [XCompute profiling 分析](skills/hcu-triton-optimization/references/xcompute-profiling.md)
 3. 把初始 profiling ZIP 或 `*-return.zip` 交给 Codex。从通过数值校验且耗时下降超过 3% 的可比候选中选最快的作为新基线，沿用其已测配置。在新基线上逐项重放其他达标改动，再根据新基线的实测热点提出新候选。交付包使用新的 `<输入标识>-<时间戳>.zip`。
 4. 在 HCU 上解压整轮并运行 `python3 run_round.py`。先跑所有方案的 benchmark 和随包数值校验，再按 `-p` / `--profile-level` 采样候选。`1` 为默认值，只采样最快的达标候选。`2` 采样所有达标候选。`3` 采样所有数值校验通过的候选。加 `--hbm-bandwidth` 可先测 HBM。汇总记录 Git 提交和运行 ID，回传同目录的 `<输入标识>-<时间戳>-return.zip`。 [算子优化工作流](skills/kernel-optimize/references/workflow.md)
 
-算子目录中的 `优化日志.md` 使用「分析」和「优化」条目。分析记录耗时、可比收益、瓶颈和建议。优化记录实际改动、候选提交的短 SHA 和相对项目根目录的候选路径。日志工具将用于检索和关联的事件保存到同目录的 `优化日志.events.json`。
+每个 case 的实验记录和产物都保存在 `output/` 下。单一输入默认使用 `output/optimization/<算子>/`，换 PT 后使用独立子目录。用 `优化日志.md` 记录分析、假设、改动、失败原因和复测结果，`优化日志.events.json` 关联运行与候选。整理基线时将 `基线演进.md` 放在同一工作目录，连同各轮源码、配置、补丁和 ZIP 一起归档。
 
-维护生成逻辑时改 `skills/` 下的程序和模板，`output/` 保存运行结果、日志与生成的交付包。已有目录用 `render_profiling.py prepare` 在新工作区更新脚本和校验清单。HCU Triton profiling 需要 Git、Python、HCU Triton、PyTorch、tritonx、Bash、xprof、xcu 和 `opt_config_cli`。 [profiling 交接清单](skills/standalone-triton-op/references/profile-workspace.md) · [算子优化工作流](skills/kernel-optimize/references/workflow.md)
+### 提炼优化 SKILL
+
+只有明确要求「提炼优化 SKILL」或「将优化经验沉淀到技能库」时，Codex 才会写入共享技能。例如，「总结这轮优化」只生成总结，「将这个 case 已验证的优化和失败教训提炼到 SKILL」才会更新知识库。
+
+提炼时核对 PT、Git 历史与同轮测量，按适用范围将已验证的收益和反例写入算子、算子族或通用技能。共享内容应能脱离实验目录独立使用。若还需复测、追溯或再次提炼，请保留相应的实验记录。详见[提炼与归档](skills/kernel-optimize/references/workflow.md#提炼与归档)。
+
+### 工具与环境
+
+已有目录用 `python -B skills/standalone-triton-op/scripts/render_profiling.py prepare` 在新工作区更新脚本和校验清单。HCU Triton profiling 需要 Git、Python、HCU Triton、PyTorch、tritonx、Bash、xprof、xcu 和 `opt_config_cli`。 [profiling 交接清单](skills/standalone-triton-op/references/profile-workspace.md) · [算子优化工作流](skills/kernel-optimize/references/workflow.md)
 
 ## CI 与本地测试
 
@@ -67,4 +79,4 @@ python -B tools/check_skill_knowledge.py
 python -B -m unittest discover -s tests -v
 ```
 
-新增 HCU Triton 算子时，用包含项目和模块的入口全名作为算子标识。以该标识生成 profiling manifest，使用独立的 `output/optimization/<算子标识>/`，再新建专用 `SKILL.md` 并向索引追加条目。新增算子和维护既有算子的经验使用不同的 PR。直接 push 时分开推送这两类变更。 [知识索引](skills/hcu-triton-optimization/references/index.md)
+新增 HCU Triton 算子时，用包含项目和模块的入口全名作为 profiling manifest 的 `operator` 和工作目录标识。既有的 `decode_attention_fwd` 沿用原标识。仅在用户明确要求提炼优化 SKILL 且有已验证经验时，才新建专用技能并追加索引。新算子收录与既有算子的经验维护使用不同的 PR，直接 push 时也分开推送。详见[知识索引](skills/hcu-triton-optimization/references/index.md#维护条目)。

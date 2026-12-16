@@ -2,25 +2,26 @@
 
 ## 通用工作流
 
-每个算子使用一个工作目录，默认 `output/optimization/<算子>/`。用 `优化日志.md` 阅读逐轮分析与实际改动，用同目录的 `优化日志.events.json` 读取结构化事件和基线、候选的关联。用实际工具链记录源码指纹、输入、设备和运行时、编译或 launch 配置、采样方式与单位。根据这些信息对照代码和采样，确定复测是否可比。
+常规优化只读 `skills/`。实验记录和产物统一保存在 `output/` 下。单一输入默认使用 `output/optimization/<算子>/`。更换 PT 时，为新 case 使用独立子目录，已有独立 `baseline/` 时沿用其父目录。用 `pt_sha256` 核对输入，避免串用其他 case 的日志和测量。
 
-新增算子时，将包含项目和模块的入口全名用作 profiling manifest 的 `operator` 和工作目录的算子标识。出包前会用已有日志和交付清单核对目录归属。若报算子不匹配，为传入算子选择它自己的工作目录。
+下文的 `CASE_DIR` 表示当前 case 的工作目录。`build_round.py next` 的输出目录使用 `CASE_DIR`，`LOG` 指向其中的 `优化日志.md`。轮次目录与 ZIP、`优化日志.events.json` 和 `基线演进.md` 都归入同一目录。将分析脚本、报告、规格和补丁放在该目录下，保持原始回传和已封存基线不变。
 
-先记录源码理解，之后按每条建议记录证据、单因素改动、复测方法与结果。候选可以采用对应工具链可独立复现的打包方式。以相同输入、设备、配置控制项和测量协议进行正确性校验与性能对照。适用时链接已有的后端知识，并把复测验证的经验写回。
+新增算子时，将包含项目和模块的入口全名用作 profiling manifest 的 `operator` 和工作目录的算子标识。既有的 `decode_attention_fwd` 沿用原标识。出包前会用已有日志和交付清单核对目录归属。若报算子不匹配，为传入算子选择它自己的工作目录。
 
-## 算子专用 skill
+首次分析时，把算子入口、调用链、分派条件、输出依赖、shape、dtype、stride、布局、边界及运行时不变量的保证来源写入本 case 的分析记录。后续按建议记录证据、假设、单因素改动、复测方法、结果与失败原因。核对源码指纹、设备与运行时、有效编译和 launch 配置、测量协议与单位，再比较正确性和性能。缺少专用技能时，使用已有通用资料和当前源码、采样继续工作。
 
-HCU Triton 的算子和算子族知识按 [HCU Triton 优化技能](../../hcu-triton-optimization/SKILL.md) 的规则沉淀进其 `references/`，逐轮证据留在工作目录的日志里。其他目标按相应后端知识库的结构组织，已有工作目录也可以保存算子专用的 `skills/<算子英文标识>-optimization/SKILL.md`。专用 skill 使用 `name`、`description` frontmatter。正文包含：
+## 提炼与归档
 
-- 算子语义、入口和调用图，并标记 kernel 的分派条件与输出依赖。
-- 真实输入的 shape、dtype、stride、布局、边界和数据有效性约束。记录可用于优化的运行时不变量，以及它们由哪里保证。
-- 按 kernel 记录 tile、grid 和编译布局。按需要关联已证实的优化、适用条件、回归边界和相关日志编号。
+仅在用户明确要求提炼优化 SKILL 时执行本节。可读取本地日志、回传与候选 Git 历史核对结论。日志编号和候选关联只用于本地追溯。
 
-初次读取源码后先写算子理解。追加日志后同步检查这些段落，更新事实、适用条件和验证状态。重复测量保存在日志，专用 skill 通过条目编号引用。附件里已有的案例可以用于起草，来自其他设备或不同构建的数字只作为案例背景。
+- **核实改动。** 按算子、case 和 PT 摘要定位初始快照与实测提交，核对最终生效的源码及配置差异。单项对照只支持该项结论，多个因素同时变化时保留组合归因。跨设备、跨构建或输出契约变化的观测分开说明。
+- **筛选证据。** 性能收益须有数值通过、同口径的基线和候选计时。保留可复用的实测反例，包括收益未达门槛、退化或编译失败。编译失败只能说明所测构建的限制。未验证假设、候选提案和逐轮明细留在工作目录。
+- **选择归属。** 具体实现或调用契约写入算子技能，依赖共同语义或布局的结论写入算子族技能，跨算子族适用的方法写入通用技能。每条经验只在最适合的一处展开，其他层级按需链接。HCU Triton 遵循[知识索引](../../hcu-triton-optimization/references/index.md#维护条目)，其他后端沿用对应知识库的组织方式。
+- **独立阅读。** 每条经验说明适用条件、瓶颈特征、优化方法、验证证据及回退边界。必要的设备、输入、配置、计时口径和结果写在正文。去掉本地日志编号、临时路径和依赖附件才能理解的引用，按读者没有实验目录的情况复核。
 
 ## HCU Triton 交接与日志
 
-以下命令中的 `LOG_TOOL` 为本技能的 `scripts/optimization_log.py`，`WORKSPACE_TOOL` 为 `standalone-triton-op/scripts/profile_workspace.py`。把占位符替换为实际路径。
+主机执行技能脚本使用 `python -B`，避免在 `skills/` 写入字节码缓存。以下命令中的 `LOG_TOOL` 为本技能的 `scripts/optimization_log.py`，`WORKSPACE_TOOL` 为 `standalone-triton-op/scripts/profile_workspace.py`。将工具、输入和工作目录占位符替换为实际路径，报告与记录文件使用 `CASE_DIR` 下的路径。
 
 ### 逐轮复测
 
@@ -46,7 +47,7 @@ Decode 用户明确指定回传中独立测量的手动提交时，下一轮 spe
 
 汇总 CSV 用 `git_commit` 和 `run_id` 绑定测量，`round-results.json` 保留基线、模式和证据路径。脚本输出 `<输入标识>-<时间戳>-return.zip`。回传可补充与本轮绑定的数值校验证据，设备采样选择只用当时已有的校验结果。下一轮晋级时，`优化日志.md` 记录入选源码提交、实际复测提交、对照提交、两次运行 ID 和各项耗时变化。 [单 PT profiling](../../standalone-triton-op/references/profiling.md)
 
-构建器为成功重放的候选登记提案别名，并绑定新基线清单、候选提交和 `carried_from` 原提交。对已交付且缺少登记的轮次，可用 `python LOG_TOOL record-replays LOG ROUND_DIR` 从封存的轮次描述和清单补登记。
+构建器为成功重放的候选登记提案别名，并绑定新基线清单、候选提交和 `carried_from` 原提交。对已交付且缺少登记的轮次，可用 `python -B LOG_TOOL record-replays LOG ROUND_DIR` 从封存的轮次描述和清单补登记。
 
 ### 手动候选
 
@@ -56,19 +57,19 @@ Decode 用户明确指定回传中独立测量的手动提交时，下一轮 spe
 
 回传时，手动候选使用相同的数值校验、可比性与晋级门槛。整轮收益以基线和手动 HEAD 的运行记录为证据。有中间提交的独立可比测量时，另行引用该提交的运行 ID 和结果。
 
-`build_round.py inspect SOURCE` 在手动候选胜出时报告 `manual_winner`，其中有复制源、基线、实测 HEAD 和手动提交信息。进入回传的候选目录，用 `git diff <复制源> <实测HEAD>` 核对手动净改动，用 `git diff <本轮基线> <实测HEAD>` 核对完整优化，用 `git show <提交SHA>` 查各笔原始说明与改动。重放候选再次胜出时，用 `manual_origin` 定位原回传，再用本轮回传核对重放后的完整差异。根据最终代码和实测提炼保留下来的继承改动、手动新增的行为和适用条件。将摘要放进下一轮规格的 `manual_promotion_summary`，填实测 HEAD 对应的完整 `git_commit` 和摘要 `text`。
+`build_round.py inspect SOURCE` 在手动候选胜出时报告 `manual_winner`，其中有复制源、基线、实测 HEAD 和手动提交信息。进入回传的候选目录，用 `git diff <复制源> <实测HEAD>` 核对手动净改动，用 `git diff <本轮基线> <实测HEAD>` 核对完整优化，用 `git show <提交SHA>` 查各笔原始说明与改动。重放候选再次胜出时，用 `manual_origin` 定位原回传，再用本轮回传核对重放后的完整差异。根据最终代码和实测总结保留下来的继承改动、手动新增的行为和适用条件。将摘要放进下一轮规格的 `manual_promotion_summary`，填实测 HEAD 对应的完整 `git_commit` 和摘要 `text`。
 
-原始提交说明和完整 SHA 按顺序保存在 `优化日志.events.json`，包括后来回退的提交。命令行直接晋级且规格无摘要时，优化日志正文列出净差异涉及的文件。已核对的原生配置参数变化也会写进正文。整理技能时引用日志编号，并核对改动的效果在最终代码中是否仍然生效。
+原始提交说明和完整 SHA 按顺序保存在 `优化日志.events.json`，包括后来回退的提交。命令行直接晋级且规格无摘要时，优化日志正文列出净差异涉及的文件。已核对的原生配置参数变化也会写进正文。将原提交、重放结果和最终生效的改动关联到本地日志。手动晋级不会触发共享技能更新。
 
 ### 登记回传
 
-`LOG` 指算子目录中的 `优化日志.md`。已有日志若把结构化事件嵌在 Markdown 中，继续追加前执行 `python LOG_TOOL migrate LOG`，将旧事件移到同目录的 `优化日志.events.json`。迁移后 `show` 仍以 `LOG` 为入口。Markdown 保留读者需要的分析和优化条目，结构化元数据由日志工具写入事件文件。
+已有日志若把结构化事件嵌在 Markdown 中，继续追加前执行 `python -B LOG_TOOL migrate LOG`，将旧事件移到同目录的 `优化日志.events.json`。迁移后 `show` 仍以 `LOG` 为入口。Markdown 保留读者需要的分析和优化条目，结构化元数据由日志工具写入事件文件。
 
 ```bash
-python WORKSPACE_TOOL verify BASE
-python LOG_TOOL ingest LOG BASE --report report.json
-python LOG_TOOL append LOG --record analysis.json
-python LOG_TOOL show LOG
+python -B WORKSPACE_TOOL verify BASE
+python -B LOG_TOOL ingest LOG BASE --report CASE_DIR/report.json
+python -B LOG_TOOL append LOG --record CASE_DIR/analysis.json
+python -B LOG_TOOL show LOG
 ```
 
 先用 `profile-run.json` 绑定构建、建议、运行环境和实际配置，再填写报告。所用的独立 benchmark 日志也放在本轮目录中。记录确认过的时间单位，保留其他 summary 指标的原始单位及字段名。一个文件含多个 kernel 或 launch 时逐行关联；匹配不确定的条目只作为待查证据。CSV 或 IR 缺失时可报告已知信息及缺口。旧目录的来源未经绑定时，用分析条目记录定性观察，待按 [交接清单](../../standalone-triton-op/references/profile-workspace.md) 重跑后导入比较。
@@ -102,7 +103,7 @@ python LOG_TOOL show LOG
 
 `failed` 用于实际校验失败，`unverified` 用于缺少与本轮构建和 PT/CASE 相符的证据。独立 benchmark 使用 `source: "benchmark"` 和独立的 `protocol`，证据可引用 `perf_out/` 的 CSV 或 `output/` 下的相应文件。已知耗时单位使用 `ns`、`us`、`µs`、`ms` 或 `s`，源字段、数据值或 `unit_field` 指定的列须能核对原单位。`header_row` 可指定非首行表头，`delimiter` 可指定逗号、分号或制表符。使用 `unit: "unknown"` 保留没有可信单位的数据，其他 summary 指标也可作为分析证据。
 
-人工条目 JSON 包含 `type`（`analysis`、`suggestion` 或 `change`）、`operator`、完整 `build_sha256` 和 `text`。有输入形状时，把清单的 `case_sha256` 和 `input_shape_sha256` 一并传入。分析的 `text` 写瓶颈，`suggestions` 写计划验证的方向。对带运行记录的回传，用 `ingest` 绑定并比较收益，耗时证据可以引用根派发表或已有 GUI `summary.csv`。没有运行记录时，可用 `append LOG --record analysis.json --summary PATH/dispatch_summary.csv` 引用计时表。用 `append` 登记 `type: "suggestion"` 并将 `parent` 设为分析编号，返回的 ID 用作 `clone` 的 `proposal_id`。建议和回传的关联保存在 `优化日志.events.json`。
+人工条目 JSON 包含 `type`（`analysis`、`suggestion` 或 `change`）、`operator`、完整 `build_sha256` 和 `text`。有输入形状时，把清单的 `case_sha256` 和 `input_shape_sha256` 一并传入。分析的 `text` 写瓶颈，`suggestions` 写计划验证的方向。对带运行记录的回传，用 `ingest` 绑定并比较收益，耗时证据可以引用根派发表或已有 GUI `summary.csv`。没有运行记录时，可用 `python -B LOG_TOOL append LOG --record CASE_DIR/analysis.json --summary PATH/dispatch_summary.csv` 引用计时表。用 `append` 登记 `type: "suggestion"` 并将 `parent` 设为分析编号，返回的 ID 用作 `clone` 的 `proposal_id`。建议和回传的关联保存在 `优化日志.events.json`。
 
 - 分析使用 `## <编号>/<序号> 分析`。开头按派发耗时表逐 kernel 列出 duration（µs），重复 dispatch 保留标识。接着写与上一可比分析的前后耗时和 speed-up，再写性能瓶颈、证据及建议。用 `run_id` 引用已导入的采样。缺少可比数据时标记待测。
 - 优化使用 `## <编号>/<序号> 优化`，填写 `parent`、`优化详情` 和 `输出`。`parent` 引用本轮分析。`text` 写实际改动和候选提交的短 SHA，在候选目录可用 `git show <短 SHA>` 查看该提交及差异。`output` 填相对项目根目录的候选目录路径，例如 `output/optimization/<算子>/<轮次>/candidates/<候选>/`。候选目录中的 `changes.patch` 保存相对基线的改动。整轮 ZIP 在交付时提供，供一次下载基线和全部候选。
@@ -125,8 +126,8 @@ python LOG_TOOL show LOG
 ```
 
 ```bash
-python skills/kernel-optimize/scripts/build_round.py inspect SOURCE
-python skills/kernel-optimize/scripts/build_round.py next SOURCE SPEC output/optimization/OPERATOR
+python -B skills/kernel-optimize/scripts/build_round.py inspect SOURCE
+python -B skills/kernel-optimize/scripts/build_round.py next SOURCE SPEC CASE_DIR
 ```
 
 源入口模块名无法从 `prof.py` 识别时，在规格中填 `tune_module` 和 `fixed_module`。手工校验可在本次方案的 `output/correctness.json` 填写 `status`（`passed` 或 `failed`）、`run_id`、`build_sha256`、`pt_sha256` 和 `evidence`。标识从同目录的 `profile-run.json` 读取，`evidence` 填本次校验输出的相对路径。把补齐证据的整个轮次目录交回分析。
