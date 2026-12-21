@@ -2,25 +2,25 @@
 
 ## 在生成的构建器中登记文件
 
-生成 `prof_<stem>.py` 时，按[单 PT profiling](profiling.md)运行 `render_profiling.py render`，再把 `scripts/profile_workspace.py`、`scripts/profile_environment.py`、`scripts/inspect_kernel_inputs.py` 和算子收集器一起放到 `profiling_templates/`。生成器写入 LF 换行，目标环境构建子目录时按原始字节复制。保留 `prof_<stem>.py -p <hash> [-o <父目录>]` 和 `bash prof.sh` 的入口。
+按[单 PT profiling](profiling.md) 准备算子收集器并运行 `render_profiling.py builder`。它生成 `prof_<stem>.py` 和 `profiling_templates/` 内的工具及模板。用 `prof_<stem>.py --list-cases` 查看 bench 的最终用例名，用 `prof_<stem>.py --case <名称> [-o <父目录>]` 生成一个独立工作区。已封存的工作区继续执行 `bash prof.sh`。
 
-在构建器实际复制每个文件时记录目标相对路径。将参与算子执行的模块登记为 `--code`，包括 Python 分派、tune 中实际调用的 launcher 以及本地 JIT 依赖。把脚本、benchmark 与参考实现、依赖声明和运行所需的输入配置登记为 `--runtime`。源码参与执行也同时提供参考时登记一次。用 `--pt` 单独登记唯一选中的原始 `.pt`。`output/`、`perf_out/`、历史输出和 cache 属于运行产物，运行文件清单仅登记运行的输入。
+在构建器实际复制每个文件时记录目标相对路径。将参与算子执行的模块登记为 `--code`，包括 Python 分派、tune 中实际调用的 launcher 以及本地 JIT 依赖。把脚本、benchmark 与参考实现、依赖声明和运行所需的输入配置登记为 `--runtime`。源码参与执行也同时提供参考时登记一次。将 `profile-case.json` 作为运行配置登记以保留用例来源。单独登记唯一复制或采集的 `.pt`。`output/`、`perf_out/`、历史输出和 cache 属于运行产物，运行文件清单仅登记运行的输入。
 
-完成复制后，在调用 `bash prof.sh` 前使用当前 Python `subprocess.run(argv, check=True)` 调用清单工具。参数由实际复制清单构造，例如：
+构建器在启动 `bash prof.sh` 前根据实际文件列表调用 `profile_workspace.seal`。以下命令展示等价的手工登记方式。
 
 ```bash
 python profile_workspace.py seal . --operator decode_attention_fwd \
   --entry decode_attention_fwd --pt 'inputs/decode_attention_fwd-<hash>.pt' \
   --code decode_attention.py --code tune_decode_attention.py \
-  --runtime bench_decode_attention.py --runtime requirements.txt \
+  --runtime bench_decode_attention.py --runtime requirements.txt --runtime profile-case.json \
   --runtime prof.py --runtime prof.sh --runtime collect_profile_artifacts.py \
   --runtime profile_workspace.py --runtime profile_environment.py \
   --runtime inspect_kernel_inputs.py
 ```
 
-存在额外模块或配置时追加对应参数。已有输入规格报告时，可通过 `--input-shapes <input_shapes.json>` 将所选 PT 的规格带入清单。否则，清单工具用随附的 `inspect_kernel_inputs.py` 从支持格式的 PT 读取输入元数据。清单工具和运行脚本来自发布目录，运行文件路径以该目录为根。
+存在额外模块或配置时追加对应参数。清单工具用随附的 `inspect_kernel_inputs.py` 从最终选中的 PT 读取元数据。手工登记时，`--input-shapes` 只接受该文件的张量名到 shape 的映射，完整的 `input_shapes.json` 保留在提取包中。清单工具和运行脚本来自发布目录，运行文件路径以该目录为根。
 
-`seal` 为新目录创建独立 Git 仓库并提交清单中的源码、脚本和运行配置。已有源码提交时，`seal` 核对登记文件与 Git 基线一致。原始 PT、`inputs/`、`output/`、`perf_out/`、`__pycache__/`、清单和运行归档留在 Git 跟踪范围之外。`prof_<stem>.py` 在发布目录和独立提取 ZIP 前，使用工作目录内的 `python profile_workspace.py verify .` 与 `git rev-parse --verify HEAD` 核对清单和 Git 提交，并确认 Git 仓库根目录就是本工作目录。交付目录保留 `.git/` 与 `profile-manifest.json`，供后续从该提交派生候选。
+`seal` 为新目录创建独立 Git 仓库并提交清单中的源码、脚本和运行配置。已有源码提交时，`seal` 核对登记文件与 Git 基线一致。所选 PT、`inputs/`、`output/`、`perf_out/`、`__pycache__/`、清单和运行归档留在 Git 跟踪范围之外。`prof_<stem>.py` 在发布目录和独立提取 ZIP 前，通过 `load_verified` 核对文件和清单，确认 Git 提交和已跟踪文件均未改变。可以在交付目录执行 `python profile_workspace.py verify .` 与 `git rev-parse --verify HEAD` 复核。交付目录保留 `.git/` 与 `profile-manifest.json`，供后续从该提交派生候选。
 
 轮次候选的清单用 `shared_input: true` 标记共享 PT。以整个轮次为单位解包和回传，保留 `baseline/inputs/` 及各候选的相对位置。`begin` 校验基线清单和原始 PT 摘要，再在候选内准备相对链接。如果解包工具把链接解成路径文本、同内容文件或留空，运行时会恢复链接。Windows 创建软链接权限不足时使用同卷硬链接。`prepare` 将共享候选转为独立基线时会复制 PT。
 

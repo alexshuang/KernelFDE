@@ -1,17 +1,20 @@
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "skills/sglang-bench-from-xlsx/scripts/generate_bench.py"
+read_workbook = runpy.run_path(str(CLI.with_name("read_workbook.py")))["read_workbook"]
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 HEADERS = ["stage", "module", "op_name", "op_type", "input_shapes", "input_dtypes"]
 COMMON = "框架 sglang / 输入 4096 / 输出 1024 / prefix_cache 0 / memory_ratio 0.7 / s150"
@@ -19,7 +22,7 @@ GQA_DTYPES = "[BF16,FP8E4M3,FP8E4M3]"
 SUPPORT_FILES = {"bench_one_batch_runner.py", "chunked_prefill.py", "capture_decode.py"}
 
 
-def write_workbook(path, sheets):
+def write_workbook(path, sheets, *, merges=()):
     workbook = ET.Element("workbook")
     entries = ET.SubElement(workbook, "sheets")
     relationships = ET.Element("Relationships")
@@ -37,7 +40,15 @@ def write_workbook(path, sheets):
                 for column, value in enumerate(values):
                     if value:
                         cell = ET.SubElement(row, "c", r=f"{chr(65 + column)}{row_number}", t="inlineStr")
-                        ET.SubElement(ET.SubElement(cell, "is"), "t").text = value
+                        if isinstance(value, int):  # Deliberately invalid shared-string reference.
+                            cell.set("t", "s")
+                            ET.SubElement(cell, "v").text = str(value)
+                        else:
+                            ET.SubElement(ET.SubElement(cell, "is"), "t").text = value
+            if merges:
+                merged = ET.SubElement(sheet, "mergeCells")
+                for ref in merges:
+                    ET.SubElement(merged, "mergeCell", ref=ref)
             archive.writestr(f"xl/{target}", ET.tostring(sheet))
         archive.writestr("xl/workbook.xml", ET.tostring(workbook))
         archive.writestr("xl/_rels/workbook.xml.rels", ET.tostring(relationships))
@@ -78,6 +89,82 @@ class SGLangBenchTests(unittest.TestCase):
             [sys.executable, str(CLI), str(self.workbook), "--output-dir", str(self.output), *args],
             cwd=ROOT, capture_output=True, encoding="utf-8", check=False,
         )
+
+    def test_optional_row_details_keep_merged_step_source_and_raw_columns(self):
+        row = ["Prefill_Chunk", "moe", "gate_up", "gemm", "[[4,8]]", "[FP4E2M1]"]
+        for label in ("step", "Step ID", "chunk_step", "chunk-index", "decode_step"):
+            with self.subTest(label=label):
+                write_workbook(self.workbook, {"ops": [
+                    [*HEADERS, label, "output_shapes", "act_quant (group)"],
+                    [*row, "0", "[[4,16]]", " fp4 g32 "],
+                    [*row, "", "[[4,16]]", ""],
+                    [*row, "003"],
+                ]}, merges=["G2:G3"])
+                plain = read_workbook(self.workbook)[0]["operators"]
+                detailed = read_workbook(self.workbook, include_details=True)[0]["operators"]
+                self.assertEqual([(op["step"], op["step_cell"]) for op in detailed],
+                                 [("0", "G2"), ("0", "G2"), ("003", "G4")])
+                self.assertEqual(detailed[0]["details"], {
+                    "H": {"header": "output_shapes", "value": "[[4,16]]"},
+                    "I": {"header": "act_quant (group)", "value": " fp4 g32 "},
+                })
+                self.assertNotIn("I", detailed[1]["details"])
+                self.assertEqual(plain, [{k: v for k, v in op.items() if k not in {"step", "step_cell", "details"}}
+                                         for op in detailed])
+
+    def test_optional_row_errors_are_local_to_malformed_or_ambiguous_rows(self):
+        row = ["Decode", "moe", "gate", "linear", "[[4,8]]", "[BF16]"]
+        write_workbook(self.workbook, {"ops": [
+            [*HEADERS, "step", "decode_step"],
+            [*row, "0", "1"],
+            [*row[:4], "bad shape", "[BF16]"],
+            [*row, "", "7"],
+        ]})
+        plain = read_workbook(self.workbook)[0]
+        self.assertEqual(len(plain["errors"]), 1)
+        self.assertFalse(any("errors" in op for op in plain["operators"]))
+        sheet = read_workbook(self.workbook, include_details=True)[0]
+        conflict, malformed, valid = sheet["operators"]
+        self.assertIn("G2, H2", conflict["errors"][0])
+        self.assertNotIn("step", conflict)
+        self.assertEqual(malformed["errors"], plain["errors"])
+        self.assertEqual(sheet["errors"], conflict["errors"] + malformed["errors"])
+        self.assertFalse(valid.get("errors"))
+        self.assertEqual((valid["step"], valid["step_cell"]), ("7", "H4"))
+
+    def test_operator_filter_precedes_input_and_detail_decoding(self):
+        write_workbook(self.workbook, {"ops": [
+            [*HEADERS, "step", "quant"],
+            [" Decode ", " layer ", "moe", "gemm", 999, "[FP4]", "7", 998],
+            ["", "", " attn ", " mha ", "[[16,128]]", "[BF16]", "0", "off"],
+        ]}, merges=["A2:A3", "B2:B3"])
+        self.assertTrue(any("shared string index 999" in error
+                            for error in read_workbook(self.workbook)[0]["errors"]))
+        module = read_workbook.__globals__
+        shapes = Mock(wraps=module["_parse_shapes"])
+        labels = Mock(wraps=module["_parse_labels"])
+        values = Mock(wraps=module["_cell_value"])
+        selected = Mock(side_effect=lambda identity: identity["op_name"] == "attn")
+        with patch.dict(module, _parse_shapes=shapes, _parse_labels=labels, _cell_value=values):
+            names = read_workbook(self.workbook, include_details=True, names_only=True)[0]
+            self.assertFalse(names["errors"])
+            self.assertEqual(names["operators"][1], {
+                "sheet": "ops", "row": 3, "stage": "Decode", "module": "layer",
+                "op_name": "attn", "op_type": "mha",
+            })
+            shapes.assert_not_called()
+            labels.assert_not_called()
+            self.assertFalse({"E2", "F2", "G2", "H2", "E3", "F3", "G3", "H3"} &
+                             {call.args[0].get("r") for call in values.call_args_list})
+            values.reset_mock()
+            result = read_workbook(self.workbook, include_details=True, operator_filter=selected)[0]
+            self.assertEqual([call.args[0] for call in selected.call_args_list], names["operators"])
+            self.assertFalse(result["errors"])
+            self.assertEqual([op["row"] for op in result["operators"]], [3])
+            shapes.assert_called_once_with("[[16,128]]")
+            labels.assert_called_once_with("[BF16]", "input_dtypes")
+            self.assertFalse({"E2", "F2", "G2", "H2"} &
+                             {call.args[0].get("r") for call in values.call_args_list})
 
     def test_extracts_attention_and_emits_one_script_per_stage(self):
         write_workbook(self.workbook, sample_sheets())

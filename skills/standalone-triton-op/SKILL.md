@@ -1,11 +1,11 @@
 ---
 name: standalone-triton-op
-description: 从现有项目提取指定 Triton 算子，交付独立推理、离线 autotune、CUDA Graph benchmark 和源码 diff。提供 PT dump 时归纳代表性 CASES，并生成 tritonx replay 和单 PT xprof 工作目录构建器。
+description: 从现有项目提取指定 Triton 算子，交付独立推理、离线 autotune、CUDA Graph benchmark 和源码 diff。可按目标算子从 shape Excel 或 PT 构造或更新 CASES，支持按 bench 用例名生成单 PT xprof 工作目录和按 hash 回放原始 PT。
 ---
 
 # 提取算子
 
-以用户指定的算子入口和源文件为准，默认交付到 `output/<目标入口名>/`。保留源模块名 `<stem>.py`，生成 `bench_<stem>.py`、`tune_<stem>.py`、`bench_to_tune_<stem>.patch`、README、运行依赖和原文件到推理文件的 unified diff。提供 PT 时再交付 `replay_<stem>.py`、`prof_<stem>.py`、profiling 模板和原始 `dump_dir/inputs/*.pt`。
+以用户指定的算子入口和源文件为准，默认交付到 `output/<目标入口名>/`。保留源模块名 `<stem>.py`，生成 `bench_<stem>.py`、`tune_<stem>.py`、`bench_to_tune_<stem>.patch`、README、运行依赖和原文件到推理文件的 unified diff。每个新包都交付 `prof_<stem>.py` 和 `profiling_templates/`。提供 PT 时再交付 `replay_<stem>.py` 和原始 `dump_dir/inputs/*.pt`。
 
 ## 1. 提取推理代码
 
@@ -15,7 +15,15 @@ description: 从现有项目提取指定 Triton 算子，交付独立推理、�
 
 ## 2. 构造 CASES 和 benchmark
 
-有 PT 时先用 `scripts/inspect_kernel_inputs.py` 扫描全部目标记录，区分模型规格、固定分配容量及变化的工作量。按模型分组，在实际观测范围内保留二次幂代表点和最大端点。用 Python 规格和 helper 构造合成输入。有录制时使用采样规格，否则提供 small、mid、large 三档。两者均准备可编辑的 `CUSTOM_CASES`。
+**先确定目标算子。** 用户提供 shape Excel 时，先确认用户指定的算子族或入口。没有目标时请用户指定，例如 attention 或 MoE。调用 `scripts/inspect_shape_excel.py`，在解析 shape 和 dtype 前筛选目标行。提取 attention 时跳过 MoE 等无关行。名称不一致时仅查看名称清单，根据源码核对别名后按准确名称筛选。见 [从 Excel 构造和更新用例](references/excel-inputs.md)。
+
+| 输入 | bench、tune 和 prof 的默认 CASES |
+|---|---|
+| Excel，可同时提供 PT | 从匹配的 Excel 行选样。Decode attention 取 `input_len + output_len // 2`，Prefill 取中间完整块和规格不同的非空尾块。按实际调用参数去重，保留各来源。兼容 PT 补充缺失的布局等信息，另作原始回放。 |
+| 仅 PT | 用 `scripts/inspect_kernel_inputs.py` 扫描目标录制，区分固定分配容量和变化的工作量。按模型分组，在观测范围内保留二次幂代表点和最大端点。 |
+| 无 Excel 和 PT | 提供 small、mid、large 三档。 |
+
+各模式均保留可编辑的 `CUSTOM_CASES`。换表时再次调用本技能，替换原默认表，核对构造器并更新补丁和来源记录。保持已封存的 profiling 基线不变。
 
 在 `bench_<stem>.py` 内维护统一的 CASES 和输入构造器。使用本文件的 `@triton.testing.perf_report` 包装完整算子调用，用 CUDA Graph 计时。做好构造、编译、预热和参考校验，再进入计时区。扫描、采样和 replay 规则见 [采集输入与回放](references/recorded-inputs.md)。
 
@@ -31,13 +39,18 @@ description: 从现有项目提取指定 Triton 算子，交付独立推理、�
 
 ## 4. PT 回放与单 PT profiling
 
-提供 PT 时复制全部匹配的原始 dump，在 `requirements.txt` 中加入 `absl-py` 和兼容的 tritonx 源码依赖。replay 从 tune 导入同签名算子，默认回放并测速全部 PT，支持 `-p` 或 `--selected-cases`、只回放的 `-nb` 及只列出的 `--list`。代表输入通过 `input_shapes.json` 的 `selected_cases[].source` 绑定原始 PT。详细接口见 [采集输入与回放](references/recorded-inputs.md)。
+每个新包在 `requirements.txt` 中加入 `absl-py` 和兼容的 tritonx。用 `scripts/render_profiling.py builder <提取包目录> --stem <stem> --entry <entry> --operator <operator> --case-source <pt|excel|synthetic> ...` 生成构建器和模板。按默认用例来源选模式，仅 PT 用 `pt`，有 Excel 用 `excel`，两者都没有用 `synthetic`。bench 的 `--list-cases --json` 接口和完整命令见 [单 PT profiling](references/profiling.md)。
 
-单 PT profiling 使用 `prof_<stem>.py -p <hash> [-o <父目录>]`。用 `scripts/render_profiling.py render` 从 `assets/profiling/` 生成共享的 `prof.py` 与 `prof.sh`，把模板随提取包交付。首次采样前登记清单和 Git，预跑从 tune 入口调优并测速。完整采样由 xprof 采集，xcu 将 XCD metrics 和派发耗时导出到本方案 `output/`，同级保留 Triton 编译产物。已有目录用 `render_profiling.py prepare` 在新位置生成基线。共享逻辑的改动提交在技能的程序和模板中，`output/` 由生成流程发布。 [单 PT profiling](references/profiling.md) · [KernelFDE 交接清单](references/profile-workspace.md)
+用 `prof_<stem>.py --list-cases` 列出 bench 合并后的 `CASES`。用 `prof_<stem>.py --case <单个最终名称> [-o <父目录>]` 指定一个用例。PT 来源的用例复制所绑定的原始文件。Excel 用例（含同传 PT）、无 PT 来源的手写用例和 small、mid、large 均按 bench 规格在独立目录采集。
+
+每次只向 [profiling 工作目录](references/profile-workspace.md) 交付一个 PT。首次采样前登记清单和 Git，预跑从 tune 入口调优并测速。xprof 采集后用 xcu 导出 XCD metrics 和派发耗时。已有目录用 `render_profiling.py prepare` 在新位置生成基线。共享逻辑的改动提交在技能的程序和模板中，`output/` 由生成流程发布。
+
+提供 PT 时复制全部匹配的原始 dump。replay 从 tune 导入同签名算子，默认回放并测速全部 PT，支持 `-p <hash>` 或 `--selected-cases`、只回放的 `-nb` 及只列出的 `--list`。代表输入通过 `input_shapes.json` 的 `selected_cases[].source` 绑定原始 PT。详细接口见 [采集输入与回放](references/recorded-inputs.md)。
 
 ## 5. 验收与归档
 
 - 用 `scripts/verify_extraction.py` 和推理源码 diff 核对 kernel、入口签名和调用路径。检查离线配置命中与旧默认值回退。
-- 运行两个 `--list-cases` 对比 CASES，核对本地报告和 CLI。用 bench 副本验证补丁能重建 tune，检查导入 tune 后推理仍绑定原来的 JIT kernel。
-- 有 PT 时检查原始文件名、hash、回放与测速选项。验证单 PT 的实际 kernel 筛选、归档内容、复跑清理和失败清理。有目标设备时执行正确性、CUDA Graph benchmark 和 xprof 验收。将替身验证和真实设备结果分别记录。
-- 在 README 记录运行与导出命令。独立推理保留原默认配置回退。核对交付中的源码、两份 diff、依赖，以及适用的 PT 和 profiling 模板。交付独立提取 ZIP 时校验归档完整性。
+- 比较 bench、tune 和 prof 的 `--list-cases`，核对最终名称和顺序一致，验证所选用例对应的 PT 来源。用 bench 副本验证补丁能重建 tune，检查导入 tune 后推理仍绑定原来的 JIT kernel。
+- 有 Excel 时核对目标、入选行、推导依据、去重和手写用例。移走 Excel 后仍可独立列举和构造输入。同传 PT 时另核对原始回放列表。
+- 有 PT 时检查原始文件名、hash、回放与测速选项。所有包都验证单 PT 的实际 kernel 筛选、归档内容、复跑清理和失败清理。有目标设备时执行正确性、CUDA Graph benchmark 和 xprof 验收。将替身验证和真实设备结果分别记录。
+- 在 README 记录运行与导出命令。独立推理保留原默认配置回退。核对交付中的源码、两份 diff、依赖、profiling 模板和适用的原始 PT。交付独立提取 ZIP 时校验归档完整性。
