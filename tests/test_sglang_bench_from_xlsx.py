@@ -1,7 +1,6 @@
 import json
 import os
 import runpy
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +18,6 @@ REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 HEADERS = ["stage", "module", "op_name", "op_type", "input_shapes", "input_dtypes"]
 COMMON = "框架 sglang / 输入 4096 / 输出 1024 / prefix_cache 0 / memory_ratio 0.7 / s150"
 GQA_DTYPES = "[BF16,FP8E4M3,FP8E4M3]"
-SUPPORT_FILES = {"bench_one_batch_runner.py", "chunked_prefill.py", "capture_decode.py"}
 
 
 def write_workbook(path, sheets, *, merges=()):
@@ -83,10 +81,27 @@ class SGLangBenchTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.workbook = self.root / "形状.xlsx"
         self.output = self.root / "scripts"
+        self.enterContext(patch.dict(os.environ, PYTHONIOENCODING="utf-8"))
+        for key in ("SGLANG_ROOT", "DUMP_INPUTS", "PAGE_SIZE"):
+            os.environ.pop(key, None)
+        self.project = self.root / "project"
+        package = self.project / "python/sglang"
+        self.model = package / "srt/models/qwen3_5.py"
+        self.model.parent.mkdir(parents=True)
+        (package / "__init__.py").write_text("raise RuntimeError('host imported SGLang')\n",
+                                             encoding="utf-8")
+        self.model.write_text(
+            "class Qwen3_5AttentionDecoderLayer:\n"
+            "    def forward(self, positions, hidden_states, residual, forward_batch,\n"
+            "                captured_last_layer_outputs=None, **kwargs):\n"
+            "        raise RuntimeError('host ran a model')\n",
+            encoding="utf-8")
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, workbook=None, with_root=True):
+        project = ["--sglang-root", str(self.project)] if with_root else []
         return subprocess.run(
-            [sys.executable, str(CLI), str(self.workbook), "--output-dir", str(self.output), *args],
+            [sys.executable, str(CLI), str(workbook or self.workbook),
+             "--output-dir", str(self.output), *project, *args],
             cwd=ROOT, capture_output=True, encoding="utf-8", check=False,
         )
 
@@ -166,286 +181,123 @@ class SGLangBenchTests(unittest.TestCase):
             self.assertFalse({"E2", "F2", "G2", "H2"} &
                              {call.args[0].get("r") for call in values.call_args_list})
 
-    def test_extracts_attention_and_emits_one_script_per_stage(self):
-        write_workbook(self.workbook, sample_sheets())
-        result = self.run_cli("--inspect")
+    def test_directory_host_and_generated_entry(self):
+        from test_sglang_module_workbook import short
+        write_workbook(self.workbook, short())
+        (self.root / "~$lock.xlsx").write_bytes(b"not a workbook")
+        made = self.run_cli("--capture-attention", workbook=self.root)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        dest = self.output / self.workbook.stem
+        self.assertEqual(sorted(p.name for p in dest.glob("*.sh")),
+                         ["decode_shape.sh", "prefill_shape.sh"])
+        self.assertTrue((dest / "module_models/entry.py").exists())
+        self.assertFalse((dest / "bench_one_batch_runner.py").exists())
+        native = json.loads((dest / "decode_shape.json").read_bytes())["cases"][0]["native"]
+        self.assertEqual(native["class_name"], "Qwen3_5AttentionDecoderLayer")
+        self.assertEqual(native["source"]["path"], "python/sglang/srt/models/qwen3_5.py")
+        self.assertEqual(native["source"]["forward_line"], 2)
+        cmd = [sys.executable, str(dest / "module_runner.py"), str(dest / "decode_shape.json")]
+        for options, backend in [([], "triton"), (["fa3"], "fa3"), (["--attention-backend", "fa3"], "fa3")]:
+            data = json.loads(subprocess.check_output(cmd + options + ["--dry-run"], cwd=self.root))
+            self.assertEqual(data["backend"], backend)
+            case = data["groups"][0]["cases"][0]
+            self.assertEqual(case["max_queries"], 64)
+            self.assertIn("decode_attention_fwd" if backend == "triton" else "flash_attn_with_kvcache",
+                          case["targets_to_capture"])
+        for flags in [["fa2"], ["fa3", "--attention-backend", "triton"], ["--row", "999"],
+                      ["--profile", "--profile-start-step", "1024"]]:
+            r = subprocess.run(cmd + flags + ["--dry-run"], capture_output=True)
+            self.assertNotEqual(r.returncode, 0, flags)
+
+    def test_generation_and_revision_selection_need_a_project(self):
+        from test_sglang_module_workbook import short
+        write_workbook(self.workbook, short())
+        for args in ([], ["--inspect", "--sglang-ref", "HEAD"]):
+            with self.subTest(args=args):
+                result = self.run_cli(*args, with_root=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--sglang-root", result.stderr)
+                self.assertFalse(self.output.exists())
+
+    def test_unavailable_native_layer_is_skipped(self):
+        from test_sglang_module_workbook import short
+        write_workbook(self.workbook, short())
+        self.model.write_text("class DifferentLayer: pass\n", encoding="utf-8")
+        made = self.run_cli("--capture-attention")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        cmd = [sys.executable, str(self.output / "module_runner.py"),
+               str(self.output / "decode_shape.json"), "--dry-run"]
+        for flags in ([], ["fa3"]):
+            data = json.loads(subprocess.check_output(cmd + flags, cwd=self.root))
+            self.assertEqual(data["initialization_count"], 0)
+            case = data["groups"][0]["cases"][0]
+            self.assertIn("Qwen3_5AttentionDecoderLayer", case["unsupported_reason"])
+            self.assertEqual(case["forwards"], 0)
+            self.assertEqual(case["targets_to_capture"], [])
+        # A worksheet with no supported modules must finish without importing
+        # Torch, TritonX, or the user's model package.
+        completed = subprocess.run(cmd[:-1] + ["--profile"], cwd=self.root, capture_output=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result, = (self.output / "results").glob("*/result.json")
+        summary = json.loads(result.read_bytes())
+        self.assertEqual(summary["counts"]["UNSUPPORTED"], 1)
+        self.assertEqual(summary["counts"]["EXECUTED"], 0)
+        self.assertEqual(summary["cases"][0]["forward"], "NOT_RUN")
+        self.assertFalse((result.parent / "forwards.jsonl").exists())
+        self.assertFalse((self.output / "tritonx_dump").exists())
+        self.assertFalse((self.output / "profiles").exists())
+
+    def test_skip_is_local_to_module(self):
+        from test_sglang_module_workbook import short
+        sheets = short()
+        decode = sheets["decode_shape"]
+        blocked = [[stage, "unmapped_layer", *cols] for stage, _, *cols in decode[3:]]
+        decode[3:3] = blocked
+        write_workbook(self.workbook, sheets)
+        made = self.run_cli("--capture-attention")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        cmd = [sys.executable, str(self.output / "module_runner.py"),
+               str(self.output / "decode_shape.json"), "fa3", "--dry-run"]
+        data = json.loads(subprocess.check_output(cmd, cwd=self.root))
+        self.assertEqual(data["initialization_count"], 1)
+        skipped, active = (g["cases"][0] for g in data["groups"])
+        self.assertTrue(skipped["unsupported_reason"])
+        self.assertEqual(skipped["targets_to_capture"], [])
+        self.assertEqual(active["native"]["class_name"], "Qwen3_5AttentionDecoderLayer")
+        self.assertTrue(active["targets_to_capture"])
+        self.assertEqual(active["forwards"], 1)
+        self.assertTrue(data["dump"])
+        self.assertTrue(data["profile"])
+        self.assertEqual(data["repeat"], 5)
+
+    def test_dump_is_opt_in_and_not_shell_content(self):
+        from test_sglang_module_workbook import short
+        sheets = short()
+        sheets["decode_shape"][-1][1] = "$(touch SHOULD_NOT_EXIST)"
+        write_workbook(self.workbook, sheets)
+        for flags, expected in [([], 0), (["--dump-target", "decode@triton=example.x:fn,power_of_2"], 1)]:
+            r = self.run_cli(*flags)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            cfg = json.loads((self.output / "decode_shape.json").read_bytes())
+            self.assertFalse(cfg["capture_attention"])
+            self.assertEqual(len(cfg["dump_targets"]), expected)
+            script = (self.output / "decode_shape.sh").read_bytes()
+            self.assertNotIn(b"touch", script)
+            self.assertNotIn(b"\r", script)
+        self.assertNotEqual(self.run_cli("--dump-target", "decode=bad;touch:fn").returncode, 0)
+
+    def test_inspect_without_writes_and_filename_collision(self):
+        from test_sglang_module_workbook import short
+        workbook = short()
+        write_workbook(self.workbook, workbook)
+        result = self.run_cli("--inspect", with_root=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        prefill, decode = json.loads(result.stdout)
-        self.assertFalse(prefill["errors"] or decode["errors"])
+        self.assertEqual(json.loads(result.stdout)[1]["cases"][0]["shape_cell"], "E5")
         self.assertFalse(self.output.exists())
-        self.assertEqual(prefill["parameters"]["batch_size"], 64)
-        self.assertIsNone(prefill["settings"]["STEP_DEFAULT"])
-        self.assertEqual(prefill["attention"][1]["inputs"][0]["shape"], [1, 16, 2560, 256])
-        self.assertEqual(prefill["attention"][2]["inputs"][1],
-                         {"name": "2", "shape": [1, 32, 128, 128], "dtype": "FP32"})
-        setup_op = prefill["operators"][-1]
-        self.assertEqual(setup_op["op_name"], "create_scalar")
-        self.assertEqual(setup_op["input_shapes"], [])
-        self.assertEqual(setup_op["input_dtypes"], [])
-        self.assertEqual((setup_op["shape_cell"], setup_op["dtype_cell"]), ("E9", "F9"))
-        self.assertEqual(decode["settings"]["STEP_DEFAULT"], 511)
-        self.assertEqual(decode["parameters"]["scenario_label"], "s150")
-        self.assertEqual(decode["attention"][0]["source"]["input_shapes"], "E6")
-        self.assertEqual(decode["attention"][0]["inputs"][0]["dtype"], "BF16")
-        self.assertEqual(decode["settings"]["KV_DTYPE_DEFAULT"], "fp8_e4m3")
-        for plan in (prefill, decode):
-            settings = plan["settings"]
-            self.assertEqual(settings["PREFILL_TOKENS_DEFAULT"], 6656)
-            self.assertEqual(settings["EXPECTED_PREFILL_FULL"], 6656)
-            self.assertEqual(settings["EXPECTED_PREFILL_REMAINDER"], 2560)
-            self.assertEqual(settings["PAGE_DEFAULT"], 64)
-            self.assertEqual(settings["PAGE_SOURCE"], "default")
-            self.assertEqual(settings["LOAD_FORMAT_DEFAULT"], "dummy")
-            self.assertEqual(settings["TARGET_DEFAULT"], "triton")
-            self.assertEqual(settings["DUMP_TARGETS_DEFAULT"], "[]")
-            self.assertEqual(plan["capture_targets"], [])
-            self.assertIn({"value": 6656, "sheet": "预填充", "cell": "A4"}, plan["sources"]["chunk_size"])
-
-        result = self.run_cli()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual({path.name for path in self.output.iterdir()}, {"预填充.sh", "解码.sh"} | SUPPORT_FILES)
-        generated = (self.output / "解码.sh").read_bytes()
-        self.assertIn(b"STEP_DEFAULT=511\n", generated)
-        self.assertIn(b"PROFILE_PREFIX=sglang_decode\n", generated)
-        self.assertIn(b"PREFILL_TOKENS_DEFAULT=6656\n", generated)
-        self.assertIn(b"DUMP_TARGETS_DEFAULT='[]'\n", generated)
-        self.assertNotIn(b"\r\n", generated)
-        for support in SUPPORT_FILES:
-            source = CLI.parents[1] / "assets" / support
-            self.assertEqual((self.output / support).read_text(encoding="utf-8"),
-                             source.read_text(encoding="utf-8"))
-
-    def test_derives_chunk_budget_from_prefill_query_axis(self):
-        sheets = sample_sheets()
-        sheets["预填充"][3] = ["这一次调用 / 1 卡 tp1"]
-        write_workbook(self.workbook, sheets)
-        result = self.run_cli("--inspect")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for plan in json.loads(result.stdout):
-            self.assertFalse(plan["errors"])
-            self.assertEqual(plan["settings"]["PREFILL_TOKENS_DEFAULT"], 6656)
-            self.assertEqual(plan["sources"]["chunk_size"], [
-                {"value": 6656, "sheet": "预填充", "cell": "E6", "origin": "shape"},
-            ])
-            self.assertEqual(plan["settings"]["EXPECTED_PREFILL_REMAINDER"], 2560)
-
-    def test_decode_does_not_inherit_prefill_from_another_scenario(self):
-        sheets = sample_sheets()
-        sheets["解码"][2] = [COMMON.replace("s150", "s200")]
-        write_workbook(self.workbook, sheets)
-        result = self.run_cli("--inspect")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        _, decode = json.loads(result.stdout)
-        self.assertFalse(decode["errors"])
-        self.assertIsNone(decode["settings"]["PREFILL_TOKENS_DEFAULT"])
-        self.assertIsNone(decode["settings"]["EXPECTED_PREFILL_FULL"])
-
-    def test_unique_chunk_shape_wins_over_metadata_and_explicit_override_wins_over_both(self):
-        sheets = sample_sheets()
-        sheets["预填充"][3] = ["这一次调用 / 1 卡 tp1 / chunk 6144"]
-        write_workbook(self.workbook, sheets)
-        result = self.run_cli("--inspect")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for plan in json.loads(result.stdout):
-            self.assertFalse(plan["errors"])
-            self.assertEqual(plan["settings"]["PREFILL_TOKENS_DEFAULT"], 6656)
-            self.assertEqual(plan["settings"]["EXPECTED_PREFILL_FULL"], 6656)
-            self.assertTrue(any(
-                all(value in note for value in ("6656", "6144", "预填充!E6", "预填充!A4"))
-                for note in plan["notes"]
-            ))
-
-        override = self.run_cli("--inspect", "--prefill-chunk-tokens", "6400")
-        self.assertEqual(override.returncode, 0, override.stderr)
-        for plan in json.loads(override.stdout):
-            self.assertFalse(plan["errors"])
-            self.assertEqual(plan["settings"]["PREFILL_TOKENS_DEFAULT"], 6400)
-            self.assertEqual(plan["parameters"]["prefill_full_tokens"], 6656)
-            self.assertEqual(plan["parameters"]["prefill_remainder_tokens"], 2560)
-            self.assertIsNone(plan["settings"]["EXPECTED_PREFILL_FULL"])
-            self.assertIsNone(plan["settings"]["EXPECTED_PREFILL_REMAINDER"])
-            self.assertTrue(any("--prefill-chunk-tokens=6400" in note for note in plan["notes"]))
-        disabled = self.run_cli("--inspect", "--prefill-chunk-tokens", "0")
-        self.assertEqual(disabled.returncode, 0, disabled.stderr)
-        for plan in json.loads(disabled.stdout):
-            self.assertFalse(plan["errors"])
-            self.assertEqual(plan["settings"]["PREFILL_TOKENS_DEFAULT"], 0)
-            self.assertIsNone(plan["settings"]["EXPECTED_PREFILL_FULL"])
-
-    def test_ambiguous_chunk_shape_requires_override_even_with_metadata(self):
-        sheets = sample_sheets()
-        sheets["预填充"].append([
-            "Prefill_Chunk", "embed", "embedding_prefill", "embedding", "[[6400],[32000,2048]]", "[I64,BF16]",
-        ])
-        write_workbook(self.workbook, sheets)
-        conflict = self.run_cli()
-        self.assertEqual(conflict.returncode, 2)
-        self.assertIn("预填充!E6, 预填充!E10", conflict.stderr)
-        self.assertIn("--prefill-chunk-tokens", conflict.stderr)
-        override = self.run_cli("--inspect", "--prefill-chunk-tokens", "6656")
-        self.assertEqual(override.returncode, 0, override.stderr)
-        for plan in json.loads(override.stdout):
-            self.assertFalse(plan["errors"])
-            self.assertIsNone(plan["settings"]["EXPECTED_PREFILL_FULL"])
-            self.assertIsNone(plan["settings"]["EXPECTED_PREFILL_REMAINDER"])
-
-    def test_prefill_non_attention_axes_and_remainder_alias(self):
-        sheets = sample_sheets()
-        sheets["预填充"] = sheets["预填充"][:5] + [
-            ["Prefill_Chunk", "norm", "attn_norm_fused_add", "rms_norm_fused_add", "[[6656,2048],[2048]]", "[BF16,BF16]"],
-            ["Prefill_Remainer", "cache", "store_kv_cache", "store_kv_cache", "[[2560,512],[2560,512]]", "[BF16,BF16]"],
-            ["Prefill_Chunk", "lm", "lm_head_prefill", "linear", "[[64,2048],[2048,32000]]", "[BF16,BF16]"],
-            ["Prefill_Chunk", "gdn", "gdn_rmsnorm_gated", "gdn_rmsnorm_gated", "[[212992,128],[128]]", "[BF16,BF16]"],
-        ]
-        sheets["预填充"][3] = ["这一次调用 / 1 卡 tp1"]
-        write_workbook(self.workbook, sheets)
-        result = self.run_cli("--inspect")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        prefill, decode = json.loads(result.stdout)
-        self.assertEqual(prefill["attention"], [])
-        self.assertEqual(prefill["operators"][1]["stage"], "Prefill_Remainer")
-        for plan in (prefill, decode):
-            self.assertFalse(plan["errors"])
-            self.assertEqual(plan["settings"]["PREFILL_TOKENS_DEFAULT"], 6656)
-            self.assertEqual(plan["settings"]["EXPECTED_PREFILL_REMAINDER"], 2560)
-
-    def test_capture_targets_are_explicit_and_filtered_by_phase(self):
-        sheets = sample_sheets()
-        sheets["预填充"][3][0] += " / backend fa3"
-        write_workbook(self.workbook, sheets)
-        options = (
-            "--dump-target", "prefill=custom.ops:chunk",
-            "--dump-target", "prefill@triton=custom.ops:reduce",
-            "--dump-target", "decode@aiter=custom.runtime:forward,power_of_2",
-        )
-        result = self.run_cli("--inspect", *options)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        prefill, decode = json.loads(result.stdout)
-        self.assertEqual(prefill["capture_targets"], [
-            {"backend": None, "target": "custom.ops:chunk", "sampling": "all"},
-            {"backend": "triton", "target": "custom.ops:reduce", "sampling": "all"},
-        ])
-        self.assertEqual(decode["capture_targets"], [
-            {"backend": "aiter", "target": "custom.runtime:forward", "sampling": "power_of_2"},
-        ])
-        self.assertEqual(prefill["parameters"]["backend"], "fa3")
-        self.assertEqual(prefill["settings"]["TARGET_DEFAULT"], "triton")
-
-        generated = self.run_cli(*options, "--backend", "aiter")
-        self.assertEqual(generated.returncode, 0, generated.stderr)
-        script = (self.output / "预填充.sh").read_text(encoding="utf-8")
-        self.assertIn("TARGET_DEFAULT=aiter\n", script)
-        self.assertIn("backend=fa3 (预填充!A4)", script)
-        targets_line = next(line for line in script.splitlines() if line.startswith("DUMP_TARGETS_DEFAULT="))
-        self.assertEqual(json.loads(targets_line.split("=", 1)[1].strip("'")), prefill["capture_targets"])
-
-    def test_rejects_invalid_capture_target(self):
-        write_workbook(self.workbook, sample_sheets())
-        for invalid in ("all=ops:forward", "decode=ops", "decode=ops:forward,every"):
-            with self.subTest(target=invalid):
-                result = self.run_cli("--dump-target", invalid)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn("STAGE[@BACKEND]=MODULE:FUNCTION[,power_of_2]", result.stderr)
-        invalid_sampling = self.run_cli("--dump-target", "prefill=ops:forward,power_of_2")
-        self.assertEqual(invalid_sampling.returncode, 2)
-        self.assertIn("power_of_2 sampling requires a decode target", invalid_sampling.stderr)
+        workbook["decode shape"] = workbook["decode_shape"]
+        write_workbook(self.workbook, workbook)
+        self.assertNotEqual(self.run_cli().returncode, 0)
         self.assertFalse(self.output.exists())
-
-    def test_rejects_capture_for_missing_phase(self):
-        sheets = sample_sheets()
-        del sheets["解码"]
-        write_workbook(self.workbook, sheets)
-        result = self.run_cli("--dump-target", "decode=ops:forward")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("缺少阶段 decode", result.stderr)
-        self.assertFalse(self.output.exists())
-
-    def test_decode_without_kv_evidence_uses_valid_midpoint(self):
-        sheets = sample_sheets()
-        sheets["解码"][5] = ["Decode", "mlp", "gate_proj", "linear", "[[64,2048],[2048,4096]]", "[BF16,BF16]"]
-        write_workbook(self.workbook, sheets)
-        for options, expected in (((), 511), (("--output-len", "2"), 0)):
-            with self.subTest(options=options):
-                result = self.run_cli("--inspect", *options)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                _, decode = json.loads(result.stdout)
-                self.assertFalse(decode["errors"])
-                self.assertEqual(decode["settings"]["STEP_DEFAULT"], expected)
-                self.assertTrue(any("中点" in note for note in decode["notes"]))
-
-    def test_page_size_from_named_physical_layout_metadata_and_override(self):
-        sheets = sample_sheets()
-        sheets["解码"][4] = [*HEADERS, "input_names"]
-        sheets["解码"].append([
-            "Decode", "gqa", "flash_attn_with_kvcache", "mha",
-            "[[64,1,16,256],[1280,256,2,256],[1280,256,2,256],[64,18]]",
-            "[BF16,FP8E4M3,FP8E4M3,I32]", "[q,k_cache,v_cache,block_table]",
-        ])
-        write_workbook(self.workbook, sheets)
-        inferred = self.run_cli("--inspect")
-        self.assertEqual(inferred.returncode, 0, inferred.stderr)
-        _, decode = json.loads(inferred.stdout)
-        self.assertEqual(decode["settings"]["PAGE_DEFAULT"], 256)
-        self.assertEqual(decode["settings"]["PAGE_SOURCE"], "physical_layout")
-        self.assertEqual(decode["sources"]["page_size"][0]["cell"], "E7")
-
-        sheets["解码"][2].append("页大小")
-        sheets["解码"][3].append("32")
-        write_workbook(self.workbook, sheets)
-        metadata = self.run_cli("--inspect")
-        self.assertEqual(metadata.returncode, 0, metadata.stderr)
-        _, decode = json.loads(metadata.stdout)
-        self.assertEqual(decode["settings"]["PAGE_DEFAULT"], 32)
-        self.assertEqual(decode["settings"]["PAGE_SOURCE"], "metadata")
-        self.assertEqual(decode["sources"]["page_size"][0]["cell"], "B4")
-
-        explicit = self.run_cli("--inspect", "--page-size", "128", "--backend", "fa3")
-        self.assertEqual(explicit.returncode, 0, explicit.stderr)
-        for plan in json.loads(explicit.stdout):
-            self.assertEqual(plan["settings"]["TARGET_DEFAULT"], "fa3")
-            self.assertEqual(plan["settings"]["PAGE_DEFAULT"], 128)
-            self.assertEqual(plan["settings"]["PAGE_SOURCE"], "override")
-
-    def test_generated_shell_scripts_pass_syntax_check(self):
-        shell = shutil.which("sh")
-        if os.name == "nt":
-            git = shutil.which("git")
-            shell = Path(git).parent.parent / "bin/sh.exe" if git else None
-        if not shell or not Path(shell).is_file():
-            self.skipTest("A POSIX shell is not available")
-
-        write_workbook(self.workbook, sample_sheets())
-        result = self.run_cli()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for filename in ("预填充.sh", "解码.sh"):
-            with self.subTest(script=filename):
-                syntax = subprocess.run([str(shell), "-n", f"./{filename}"], cwd=self.output,
-                                        capture_output=True, encoding="utf-8", check=False)
-                self.assertEqual(syntax.returncode, 0, syntax.stderr)
-
-    def test_shape_dtype_count_mismatch_names_source_cells(self):
-        write_workbook(self.workbook, sample_sheets("[BF16,FP8E4M3]"))
-        result = self.run_cli()
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("E6 / F6", result.stderr)
-        self.assertIn("different lengths", result.stderr)
-        self.assertFalse(self.output.exists())
-
-    def test_reports_conflicting_metadata_and_invalid_decode_step(self):
-        write_workbook(self.workbook, sample_sheets(decode_config="同一次调用 / bs64 / 输入 2048"))
-        conflict = self.run_cli()
-        self.assertEqual(conflict.returncode, 2)
-        self.assertIn("解码!A3, 解码!A4", conflict.stderr)
-        self.assertIn("--input-len", conflict.stderr)
-
-        invalid_step = self.run_cli("--input-len", "4096", "--profile-start-step", "1023")
-        self.assertEqual(invalid_step.returncode, 2)
-        self.assertIn("1023", invalid_step.stderr)
-        self.assertFalse(self.output.exists())
-
-        valid_step = self.run_cli("--input-len", "4096", "--profile-start-step", "150")
-        self.assertEqual(valid_step.returncode, 0, valid_step.stderr)
-        self.assertIn("4247", (self.output / "解码.sh").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

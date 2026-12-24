@@ -1,4 +1,4 @@
 interface:
-  display_name: "从 Excel 生成 SGLang 复现脚本"
-  short_description: "从 Excel 生成 Triton 和 FA3 benchmark，按请求采集算子输入"
-  default_prompt: "使用 $sglang-bench-from-xlsx 解析所附 Excel，并为每个阶段生成支持分块 prefill 的 SGLang 脚本。仅按请求配置算子输入采集。"
+  display_name: "从 Excel 复现 SGLang 单卡模块"
+  short_description: "加载指定 SGLang 项目的原生层，逐表生成单卡 benchmark、采样与回放脚本"
+  default_prompt: "使用 $sglang-bench-from-xlsx 解析 Excel，从指定 SGLang 源码定位原生模块，为每张表生成单卡基准脚本。通用模块默认 Triton，原生层有专用要求时自动选择 DSA 或 dsv4。支持显式 FA3。按请求启用采样和性能追踪。"
