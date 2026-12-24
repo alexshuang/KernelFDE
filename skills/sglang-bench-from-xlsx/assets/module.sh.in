@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+# An omitted backend lets the runner resolve each module independently.
+exec "${PYTHON:-python3}" "$here/module_runner.py" "$here/@STEM@.json" "$@"
