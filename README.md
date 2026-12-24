@@ -40,7 +40,7 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 | 技能 | 输入与交付 |
 |---|---|
 | [提取算子](skills/standalone-triton-op/SKILL.md) | 从源码提取独立算子，支持按目标从 shape Excel 或 PT 构造用例。benchmark、autotune 和 HCU profiling 共用同一组用例。有原始 PT 时另提供回放脚本。 |
-| [从 Excel 生成 SGLang 复现脚本](skills/sglang-bench-from-xlsx/SKILL.md) | 提取模型参数和算子输入，生成支持 Triton、FA3、分块 prefill 和按需 TritonX 采集的脚本。 |
+| [从 Excel 复现 SGLang 单卡模块](skills/sglang-bench-from-xlsx/SKILL.md) | 从指定的 SGLang 项目加载原生模块，按表生成单卡脚本。支持 Triton、FA3、DSA、dsv4、投机阶段、模块及 kernel 性能 CSV 汇总、trace、TritonX 采样和回放。 |
 | [优化算子](skills/kernel-optimize/SKILL.md) | GPU kernel 优化入口。按设备与工具链选择分析资料，提出候选，维护逐轮日志和复测。 |
 | [部署算子](skills/kernel-deploy/SKILL.md) | 从优化包首次发布或增量合并到算子库，生成独立 benchmark 用例、部署补丁和记录。首版支持 `decode_attention_fwd`。 |
 | [HCU Triton 优化技能](skills/hcu-triton-optimization/SKILL.md) | 提供 HCU Triton 的 codegen 与性能诊断方法，通过[参考索引](skills/hcu-triton-optimization/references/index.md)查阅算子与算子族经验。 |

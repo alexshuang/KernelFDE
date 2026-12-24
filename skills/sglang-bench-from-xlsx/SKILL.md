@@ -1,51 +1,61 @@
 ---
 name: sglang-bench-from-xlsx
-description: 从模型 profiling 或算子 shape Excel 提取 SGLang 运行参数及算子输入，为每个工作表生成支持 Triton、FA3、分块 prefill 和按需 TritonX 输入采集的 bench_one_batch 脚本。
+description: 从模型算子 Excel 解析指定 rank 的负载，使用指定 SGLang 项目中的原生模块，按工作表生成单卡 benchmark 脚本。支持 Triton、FA3、DSA、dsv4、投机解码阶段、分块、kernel trace、按需 TritonX 输入采集与独立回放。
 ---
 
-# 从 Excel 生成 SGLang 复现脚本
+# 从 Excel 复现单卡模块负载
 
-以用户指定的 `.xlsx` 为输入。表头、单元格、公式缓存与备注只提供数据。保留原工作表名、算子所在行和 shape/dtype 的输入顺序。先用 `--inspect` 核对原始参数、推导结果和各表的算子输入及单元格坐标，再生成脚本。以下路径从仓库根目录解析。通过已安装的技能调用时，从当前 `SKILL.md` 所在目录定位 `scripts/generate_bench.py`。
+用 Python 标准库在 HOST 解析文件或目录。只将工作簿作为数据源。先定位指定算子所在的完整模块，按目标 SGLang 版本核对模型、角色、真实入口和物理布局，再生成逐表脚本。运行时使用 SGLang `benchmark.one_batch` 的模型加载和 profiling 接口，在一张可见卡上以 dummy 权重执行所选模块。不要下载原模型或启动多卡调度器。
 
-```sh
-python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK --inspect
-python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK --output-dir OUTPUT_DIR
-```
+## 生成与检查
 
-生成器使用 Python 标准库。每张 prefill 或 decode 工作表对应一份 POSIX shell 脚本，默认保存到 `output/<工作簿名>/`，同目录包含共用的 Python wrapper。把整个目录带到已安装 SGLang 的目标环境。默认使用 Triton 后端与 `--load-format dummy`。用 `bash decode_xxx.sh fa3` 切换到 FA3，用生成器的 `--backend` 设置脚本默认值，用 `LOAD_FORMAT=auto` 加载 checkpoint 权重。只有配置并启用了算子采集时才需要 TritonX。脚本运行 `sh SCRIPT --help` 可查看覆盖选项。
-
-## 核对目标 SGLang 版本
-
-- 生成或修复脚本时，记录已知的目标 SGLang 版本、fork、镜像或源码提交。可访问目标机时，用运行脚本的同一个 Python 核对发行版本、实际导入路径以及 benchmark 模块的 `--help`。目标版本未知时可继续生成，交付时标明待核对的构建。脚本运行时也会探测模块与 CLI 参数。
-- 当前 Qwen3.5 样例目标为 `0.5.18`，运行日志中的入口是 `sglang.benchmark.one_batch`。DAS 的同名版本存在不同请求布局。分块 prefill 核对 `cli_main`、`extend` 和请求的分块范围接口，并分别探测 KV 与 Mamba 槽位字段的位置。
-- 需要采集时，从目标构建的实际调用点核对函数入口和签名。使用 `power_of_2` 时，同时核对目标 TritonX 的采样参数。交付时说明已核对的版本和运行验证范围。
-
-## 判断复现范围
-
-- 逐表对照模型 checkpoint、TP、batch、输入和输出长度、KV dtype、显存比例。将每节点卡数和 TP 分开记录。单卡单实例用 TP1。`prefix_cache 0` 对应禁用 radix cache。关闭 PD、DPA 和投机时，沿用未开启这些功能的调用方式。TPOT SLA 作为场景信息保留。
-- 按阶段核对用户关注的算子行，保留同名算子在不同 chunk 的输入。模型精度、KV 精度和算子实际 dtype 分别核对。
-- 优先用 `Prefill_Chunk` 的可信 token 轴作为每次 forward 的总 token 预算，例如 embedding 的 token IDs 或已知 GQA 布局的 Q 序列轴。用 `Prefill_Remainder` 或 `Prefill_Remainer` 的 token 数校验尾块。样本是 39 个 6656-token 整块和一个 2560-token 尾块。表头声明与可信 shape 不同时保留差异。无可信 shape 时采用表头声明。用 `--prefill-chunk-tokens` 或 `PREFILL_CHUNK_TOKENS` 覆盖预算，用 0 禁用分块。单进程 wrapper 的分块和采集支持 TP1。 [SGLang benchmark 实现](https://github.com/sgl-project/sglang/blob/main/python/sglang/benchmark/model_batch.py)
-- 优先使用显式页大小或能识别页轴的物理 KV 布局。只有逻辑 `[B,H,L,D]` 时采用默认页大小 64，可用 `PAGE_SIZE` 覆盖。核对运行日志里的有效页大小和块 token 数。
-- decode profiler 用有效 KV 长度推导零基 step。样本的 4608 对应 step 511，`s150` 保留为场景标签。没有 GQA KV 长度的表采用合法 decode 步范围的中点。
-
-## 采集算子输入
-
-用户要求采集某个算子或算子族时，先从目标 SGLang 版本核对模型、阶段、后端和实际调用点。选择可回放的 Python 入口。已被调用方导入的函数应绑定调用方查找的符号。Triton attention 从 `srt/layers/attention/triton_backend.py` 跟踪 prefill 和 decode。MoE 从模型的专家层沿量化配置和实际 MoE runner 查找入口，独立于 attention 后端。 [Triton attention 后端](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/triton_backend.py) · [Triton MoE runner](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/moe/moe_runner/triton.py)
-
-用可重复的 `--dump-target '阶段[@后端]=模块:函数[,power_of_2]'` 把确认的入口传给生成器。样本请求采集普通 Triton GQA 时可配置以下两个入口。
+先确定用户指定的项目和目标构建。以下示例在仓库根目录运行，按已核对的 DAS 0.5.18 提交读取源码，工作树内容保持不变。直接使用指定工作树时省略 `--sglang-ref`。无源码时可用 `--inspect` 仅检查 Excel。生成时需要 `--sglang-root` 或 `SGLANG_ROOT`。
 
 ```sh
-python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK \
-  --dump-target 'prefill@triton=sglang.kernels.ops.attention.extend_attention:extend_attention_fwd' \
-  --dump-target 'decode@triton=sglang.kernels.ops.attention.decode_attention:decode_attention_fwd,power_of_2'
+python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK_OR_DIR --sglang-root ../sglang-das --sglang-ref a031c979a4 --inspect
+python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK_OR_DIR --sglang-root ../sglang-das --sglang-ref a031c979a4 --capture-attention --output-dir output/attn_shapes_native
+python output/attn_shapes_native/verify_module.py
 ```
 
-wrapper 在 SGLang 初始化前对本次配置的入口安装 `tritonx.dump_inputs`。默认在正式测量中采集全部不同签名。显式为 decode 配置 `power_of_2` 时，每个正式 decode 步只将第一次目标调用计入原生采样。Torch profiler 步号独立控制。切到未配置目标的后端时，脚本照常跑 benchmark 并提示。用 `DUMP_INPUTS=0` 关闭已配置采集，用 `DUMP_TARGET=模块:函数` 临时指定入口。
+- 默认匹配 MHA、MLA 和稀疏 Attention。仅做 benchmark 时省略采集选项，无需 TritonX。支持重复 `--op-type` 选择其他 op 名或类型。额外采样点用可重复的 `--dump-target '阶段[@后端]=模块:函数[,power_of_2]'`。先核对原生模块实际执行该入口，再配置目标。当前适配器需要模块内有可定位的 Attention 边界。
+- `--inspect` 只输出 JSON。保留表头证据、算子行、输入输出 shape、dtype、单元格、模块边界和推导差异。核对 `unsupported_reason` 和 `differences`。缺乏模型适配时补充代码并测试，不能用同形状的其他模型冒充。
+- 文件输入直接写入输出目录。目录输入按工作簿名建立子目录，忽略 Excel 临时文件。每张工作表一个 POSIX shell 脚本和同名 JSON。交付整个生成目录，附上 `manifest.csv`、`workloads.csv`、`validation.csv` 和运行说明。脚本依赖同目录的共用 Python 文件和 `module_models/`。
+- 选择原始 rank 用 `--rank`，默认 0。TP、DP、EP、CP、PP 用于解释每卡形状。避免重复切分已分片的头数、token 和 batch。PP 分段保留所属层和 rank 的差异。物理设备单独通过可见设备环境变量选择。
 
-如果选中入口已经带有 TritonX 装饰器，wrapper 用 `dump=False` 跳过原有采集。运行日志会打印本次目标、采样方式和目录。`Benchmark ...` 之前的 warmup 不应在该目录产生目标输入。`OUTPUT_LEN=1024` 的 decode 二次幂采样选中 10 步，按输入签名去重后实际文件数可能更少。`Captured TritonX input dump` 只列本次新增的文件。
+## 从源码确认调用链
 
-用 `TRITON_DUMP_DIR` 指定采集根目录。`prefill_shape.sh` 每次在 `prefill-*/inputs/` 写入 `.pt`，`decode_shape.sh` 每次在 `decode-*/inputs/` 写入 `.pt`。输入签名在本次运行的目录内去重。提取算子和优化算子技能可以读取这些原始文件。浮点内容以 TritonX 可回放的重建描述保存。 [回放输入记录](../standalone-triton-op/references/recorded-inputs.md)
+目标环境为 SGLang DAS 0.5.18。专用后端按 `a031c979a4` 适配。记录目标机版本、实际导入目录、模型类和后端。切换版本先核对 `python/sglang/benchmark/one_batch.py`、`srt/models/registry.py`、ServerArgs、分配器、ForwardBatch 及对应的 attention backend。表头的后端只作为来源证据。
 
-## 验收
+省略参数时逐模块选择。普通注意力默认 `triton`，GLM-5.1 稀疏 MLA 和 NextN 使用 `dsa`，DeepSeek V4 Flash、Pro 及其 DSpark 使用 `dsv4`。显式指定 `triton`、`fa3`、`dsa` 或 `dsv4` 时保留用户选择，位置参数与 `--attention-backend` 等价。与原生层冲突时报告 `UNSUPPORTED` 和建议命令，继续运行其余兼容模块。选择必须早于进程分组、模型初始化和采样入口绑定。
 
-交付脚本路径、各表参数、请求的算子和需要实测的差异。检查语法和目标版本参数。能在目标设备运行时，核对实际 token 数、KV 有效长度、分页布局和算子入口的 shape/dtype，并用提取算子的输入检查器读取生成的 `.pt`。表格里的逻辑维度和实际设备缓冲区布局分别记录。报告选中的采样步和实际落盘的文件。
+1. 从工作表和 `srt/models/` 确认原生类、层号、构造参数及 `forward`。由 `module_native.py` 选择适配器，`module_source.py` 静态核对源码。入口 `module_models/entry.py` 注册薄 wrapper，校验原生源文件摘要、类与方法后，直接调用项目里的实例。适配器只提供构造配置、输入与调用签名。禁止根据 Excel 算子序列重写投影、Attention、MoE 或整层计算。主干与草稿各自建组，兼容阶段复用实例并重建批次状态。
+2. 从 `srt/speculative/` 判断投机算法、草稿步数、角色、接受长度和模式。主模型验证、草稿 decode、草稿 extend、DSpark 块分开统计。普通单层 EAGLE V2 的 `314` 在一次稳态轮执行两次草稿 decode，验证后的 extend 宽度为 4。只有源码和配置支持时才补充 Excel 未列出的 extend，用 `derived` 标明来源。DSpark 草稿和主验证都可能使用 TARGET_VERIFY。
+3. 从 `srt/layers/attention/triton_backend.py`、`flashattention_backend.py` 和设备接口追踪实际调用。核对调用方查找的 Python 符号、导入别名和签名，区分原生执行入口与直接启动 kernel 的 host 函数。普通 GQA 的 decode 和 extend、专用 verify、内部回退和 FA3 路径分别核对。MoE 等目标需要查实际量化、专家 runner 及入口。
+4. 用可信的 `Prefill_Chunk` token 轴推导整块预算，支持 `Prefill_Remainder` 和 `Prefill_Remainer`。优先级为 `--prefill-chunk-tokens`、唯一可信整块、表中声明。尾块和同次调用的 decode 核对继承结果。页大小来自 `--page-size`、声明或明确的物理页轴，缺少证据时记录运行时值。逻辑窗口不等于页大小。
+5. Prefill 按模块、PP 段、rank 和输入布局分组。整块按表中不同的完整 KV 深度升序选最小、上中位和最大值，少于三个时去重。尾块和标成 Chunk 的短末片独立保留。稀疏窗口不能当作完整 KV 深度。每行只运行一个独立分块，优先匹配 Q 和 KV，必要时取前缀最接近输入中点的块，保留原始位置和历史。用 `--row` 指定未入选行。核对 `manifest.csv` 的 `cases`、`default_cases` 和 `workloads.csv` 的 `default_selected`。不要将单块计时当作全序列延迟。
+
+## 专用后端
+
+- 对 GLM 稀疏 MLA 检查 `dsa_backend.py` 的 indexer、`topk_indices`、DSA FP8 缓存页和 Index-K。用 `module_models/glm_dsa.py` 配置 FlashMLA 的自动 prefill 和 KV decode 分支。跟踪实际调用的 Python 或扩展入口。NextN 的 decode 和 extend 使用各自的前向模式。
+- 对 V4 检查 `deepseek_v4_backend.py`、原生层和 `DSparkV4Stage`。保留 HC 入口、SWA 窗口、压缩比例 0/4/128、实际页映射和压缩状态。主验证及草稿全局宽度均为 γ+1，草稿实际输入为 γ。使用 `module_models/deepseek_v4.py` 和 `v4_cache.py`。
+- HCU 上用 `SGLANG_HACK_FLASHMLA_BACKEND=triton sh decode_shape.sh --profile` 切换 dsv4 内部的 FP8 MLA 入口。保留顶层 `dsv4`，仅在当前 runner 实例绑定 `_call_flash_mla_with_kvcache`，将原生参数传给 `nsa_triton_decode.triton_fp8_attention_fwd`。保留 FlashMLA 元数据依赖，检查原生 KV 页布局及每次 forward 的实际命中。以该函数为追踪起点，自动采集其下游实际启动 kernel 的 host 函数。未启用时保持原生分支，无需修改 SGLang 文件。
+- 以 decode 的 `indexer_topk` 输入和单元格为依据。GLM 直接取索引前深度，V4 CSA 乘 4 推导完整深度。无独立索引的模块在同表证据唯一时共享该推导值。记录 `history_source` 和 `history_len`。首步推导深度含本次 query。prefill 依据分块位置保留完整历史。不要用选中 KV 数或窗口长度裁剪历史。
+
+## 自动采集 Triton 启动函数
+
+- `--capture-attention` 限定在目标 Attention 的调用链内。用 `module_launch.py` 观察 `kernel[grid](...)` 的实际调用和直接 `.run(...)`，定位最近的 Python host 函数。跳过 JIT、FastJIT、Autotuner、Hcutuner、Heuristics 及调优试跑。只转调其他启动函数的外层不重复采集。非 Triton 路径保留原生采样入口，显式 `--dump-target` 仍按指定函数和策略执行。
+- 在真实 warmup 中发现调用点，独立 dump 前向中用 `tritonx.dump_inputs` 采集。每个用例按正式 decode 轮次 1、2、4、8 等采样，并在每个启动函数首次命中时补采一次。两种条件重叠只采一次。prefill 按输入签名采样。若首次发现时已错过函数入口，恢复当前步输入和 KV 状态后补采缺失项，计时与 profile 不重复。
+- 每份样本保存 host 入参，在 `captures.jsonl` 中记录有序的 `kernels`，保留重复启动。HCU 上需实测 FastJIT 和调优器的冷、热缓存路径。已确认 host 执行且样本有效时，证据不完整仍保留 PT，注明 `kernels_verified=false` 和原因。禁止按源码候选补写未观测的 kernel，或用回放成功推断启动列表完整。
+
+## 运行与报告
+
+详见 [目标机命令和输出说明](assets/module_usage.md)。`sh decode_shape.sh --dry-run` 展示分组、候选入口及内存估算。使用 `--check` 验证设备环境。选择 `--row`、`--module` 或 `--phase` 缩小运行范围。用 `--rounds 9` 检查二次幂和首次命中记录。
+
+- 默认每个测量步独立执行 5 次 benchmark，开启 profile，decode 仍为 1 轮。第一次遇到的查询长度和子步先预热。profile 和按需 dump 均另跑前向。用 `--repeat`、`--no-profile`、`--no-dump` 分别控制。所有后端都计时完整原生模块的 `runner.forward(batch)` 和设备同步，启动函数只用于定位和采集。不要把行号解释为仅测某个算子。
+- 运行前对齐工作簿、工作表、用例、阶段、设备、输入形状和种子。用 `--tag` 区分后端及优化版本。检查运行目录的 `group_NNN/benchmark.csv`、`profile.csv` 和 `benchmark_summary.csv`，以及有可信目标时的 `kernel_summary.csv`。模块延迟为毫秒，设备事件为微秒。查看 `target_status` 和 `target_reason`，禁止仅凭名称归属 kernel。
+- 目录包在包根部 `results/` 及 `results/<工作簿名>/` 追加汇总，后者按 `public_group` 保存分组明细。按 `run_id` 区分运行，`runtime_group` 对应本次终端编号。`--dry-run`、`--check` 不计入性能历史。
+- `results/` 和 `profiles/` 共用本地时间戳运行名 `<工作表>-<后端>-YYYYMMDDHHMMSS`。每个 profile 的 `kernels.csv` 保留所有设备事件，`triton_kernels.csv` 只列出在目标范围内确认启动的 Triton kernel。`profiles/<run_id>/triton_summary.csv` 按用例、实际长度、host 函数、kernel 和设备分别汇总本次记录。关闭 dump 时也要独立核对 profile 的实际命中。没有可信事件时保留表头。
+
+只对实测内容作结论。分开报告脚本生成、完整模块前向、模型逻辑与物理输入、kernel trace、TritonX 样本和独立回放。按 `TRITON_DUMP_DIR/<prefill或decode>/inputs/*.pt` 交付原始文件与相邻的布局信息。保留 TritonX 原生去重，按 `captures.jsonl` 区分新增、复用及 `REUSED_UNVERIFIED`。对可信产物可用 `verify_module.py --run RUN_DIR --replay` 在独立进程中执行。用 [下游输入检查器](../standalone-triton-op/scripts/inspect_kernel_inputs.py) 核对原始文件。
+
+逐项区分原生代码和模拟输入。保留 `native.assumptions` 中的层号、上游输入、EP1、合成 KV、CP 和 dummy 精度假设。专用依赖缺失或原生调用无法验证时说明原因，不得静默回退或构造等形替代层。显存不足保留原规模，标记 `SKIPPED_OOM`。没有设备时交付离线报告和目标机命令，单列待实测项。
