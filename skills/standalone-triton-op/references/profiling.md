@@ -1,23 +1,60 @@
-# 单 PT profiling
+# 用 bench 的 CASES 构建单 PT profiling 目录
 
-提供原始 PT 时，在算子交付目录生成 `prof_<stem>.py`。先用技能的生成器从仓库模板生成 `profiling_templates/prof.py` 和 `prof.sh`，加入该算子的 `collect_profile_artifacts.py`。交付的构建器运行时原样复制模板。README 记录所需的 Git、Bash、`tar`、HCU Triton、tritonx、xprof、xcu 及 `opt_config_cli`。独立提取示例为 `python prof_decode_attention.py -p a3e0089c9d67 -o ./profiles`。
+每个提取包都生成 `prof_<stem>.py`。用 `--list-cases` 列出 bench 合并后的用例名，`--case` 每次只接受一个完整名称。缺省、重复和未知名称都会在准备输入前报错。原始 PT 按 hash 回放仍使用 [replay 脚本](recorded-inputs.md)。
 
-```bash
-python skills/standalone-triton-op/scripts/render_profiling.py render profiling_templates \
-  --tune-module tune_decode_attention --entry decode_attention_fwd \
-  --env SGLANG_KV_LAYOUT_HCU_FA=true
+## 在提取包中生成构建器
+
+让 `bench_<stem>.py` 在合并 `DEFAULT_CASES` 和 `CUSTOM_CASES` 后、导入 torch、Triton 和算子前支持以下分支。普通 `--list-cases` 保留现有展示格式。`--list-cases --json` 只输出一个 JSON 对象，按 CASES 的迭代顺序保留名称。规格用标准 JSON 值或 dataclass 表达，涉及 dtype 等对象时先转换为稳定的参数描述。
+
+```python
+if __name__ == "__main__" and "--list-cases" in sys.argv:
+    if "--json" in sys.argv:
+        import dataclasses
+        import json
+        print(json.dumps({"cases": CASES, "defaults": list(DEFAULT_CASES)},
+                         default=dataclasses.asdict, allow_nan=False))
+    else:
+        list_cases()
+    raise SystemExit(0)
 ```
 
-`--env` 按输入的真实布局设置，可重复使用。调优、采样或 xcu 导出有共用改动时，先改技能的 `assets/profiling/` 和 `scripts/`，再重新生成模板或基线。
+准备好推理、bench、tune、`requirements.txt` 和针对该算子实现的 `profiling_templates/collect_profile_artifacts.py`。收集器沿用下文的 `kernels`、`collect` 接口。生成器会执行受信任的 bench 列举命令，在 `profiling_templates/` 安装采集脚本、单 PT 模板及清单工具，并将文件列表、环境和 PT 绑定写入 `builder.json`。运行时直接从 bench 读取最新 CASES。不要在 prof 内复制用例表。
 
-需要采样未走 autotune 的验证、分流或回退 kernel 时，设置 `KERNELFDE_XPROF_EXTRA_KERNELS` 为逗号分隔的 kernel 名。生成的 `prof.sh` 将这些名字追加到 xprof 过滤器，编译产物导出使用原 autotune winner 名单。
+```bash
+python -B skills/standalone-triton-op/scripts/render_profiling.py builder output/decode_attention_fwd \
+  --stem decode_attention --entry decode_attention_fwd --operator decode_attention_fwd \
+  --case-source excel --code environ.py --code runtime_context.py \
+  --code score_mod.py --code utils.py --env SGLANG_KV_LAYOUT_HCU_FA=true
 
-按 [KernelFDE 交接清单](profile-workspace.md) 将清单工具随模板交付，由构建器在首次采样前登记实际运行文件。`prof.sh` 为每次成功采样记录构建摘要和运行 ID。
+cd output/decode_attention_fwd
+python prof_decode_attention.py --list-cases
+python prof_decode_attention.py --case "$CASE_NAME" -o ./profiles
+```
+
+将 `CASE_NAME` 设为列出的一个完整名称。`--stem` 对应源文件名，`--entry` 是 tune 的公开函数名，`--operator` 沿用优化工作区的算子标识。推理和 tune 源文件、bench 和依赖声明自动登记。用可重复的 `--code`、`--runtime` 补充算子依赖和运行配置，`--env` 设置布局等变量。README 记录 Git、Bash、`tar`、HCU Triton、PyTorch、tritonx、xprof、xcu 和 `opt_config_cli` 依赖。
+
+| `--case-source` | 默认用例的来源 | 准备方式 |
+|---|---|---|
+| `pt` | 只提供原始 PT | 按 `input_shapes.json` 中的明确绑定复制原文件 |
+| `excel` | Excel，允许同时提供 PT | 按选中的 bench 规格采集。即使有同形 PT 也独立采集 |
+| `synthetic` | 未提供 Excel 或 PT | 按选中的 small、mid、large 规格采集 |
+
+所有模式下新增的 `CUSTOM_CASES` 都可直接选择并采集。更换输入来源或默认 PT 时，更新 bench 和来源信息，再用 `builder ... --replace` 刷新提取包。已经封存的目录保持独立。单独更新内层模板可使用 `render`。已有基线迁移见 [交接清单](profile-workspace.md)。
+
+## 准备一个可回放的 PT
+
+**绑定原始文件。** 仅在 `pt` 模式下，给每个默认 CASE 指定一条 `selected_cases` 记录，例如 `{"name":"step_1","bench_name":"b_64_ctx_4608","source":"decode_attention_fwd-b3be4575506a.pt"}`。`bench_name` 默认取 `name`。生成时核对完整文件名、入口、绑定唯一性和覆盖范围，记录用例参数与 PT 的 SHA-256。运行时按选中名称复制 `dump_dir/inputs/` 下的原件，核对摘要。缺失或过期时停止。要修改规格，可换一个新名称放入手写用例。
+
+**采集合成输入。** 构建器在独立子进程中设置临时 `TRITON_DUMP_DIR` 和 `TRITON_CACHE_DIR`。由 `bench.make_inputs(bench.CASES[name])` 返回关键字参数字典或 `(args, kwargs)`。构造器返回额外数据时，提供 `bench.profile_inputs(spec)` 复用它并提取目标参数。`capture_case.py` 临时对 tune 的原名公开入口套用 `tritonx.dump_inputs(target, compress_all=False)` 并调用一次。采集和试回放都在正式计时前完成。
+
+TritonX 在算子执行前写 PT。等待算子调用和设备同步成功，核对唯一 PT 的入口、参数、张量 shape、dtype 和 stride。另起进程调用 `replay_inputs(target).replay_all()` 验证后，只将该文件带入工作区的 `inputs/`。采集或试回放失败时停止。临时缓存和中间产物不进入发布包，原始回放目录不变。
+
+当前 TritonX 按参数名回放，字符串会被解释为张量描述。目标入口应支持按名传参。浮点张量按 shape、dtype 和种子重建，无法保证还原原值或共享存储。布局不兼容时采集脚本会报错，对依赖实际值或别名的算子还要做目标设备正确性校验。
 
 ## 构建独立目录
 
-- 指定一个完整 hash 或唯一前缀，从 `dump_dir/inputs/` 查找 `<op>-<hash>.pt`。缺失或歧义时在启动采样前退出。发布名称使用匹配后的完整 hash。
-- 在临时工作目录复制推理、tune、bench、本地辅助模块、运行配置和 `requirements.txt`。只将选中的原始 PT 复制到根目录的 `inputs/`，同级放置 profiling 模板与清单工具。首次采样前用 `seal` 写入清单并建立独立 Git 基线，提交只跟踪源码、脚本和运行配置。确认该交付方式对应的目标路径可用，再启动采样。
+- 登记实际复制的文件。`profile-case.json` 记录用例名、来源、规格摘要和 PT 文件名及摘要。首次正式采样前用 `seal` 写入清单并建立独立 Git 基线，详见 [KernelFDE 交接清单](profile-workspace.md)。`prof.sh` 为每次成功采样记录构建摘要和运行 ID。
+- 需要采样未走 autotune 的额外 kernel 时，用 `KERNELFDE_XPROF_EXTRA_KERNELS` 指定逗号分隔的名字。`prof.sh` 将这些名字追加到 xprof 过滤器，编译产物导出仍使用原 autotune winner 名单。
 - `prof.py` 以自身所在目录为 `root`，将工作目录和 `TRITON_DUMP_DIR` 指向 `root`，再从 `tune_<stem>.py` 导入目标算子。Decode attention 的导入为 `from tune_decode_attention import decode_attention_fwd`。用 `replay = tritonx.replay_inputs(target)` 创建回放并执行 `replay.replay_all()`。指定 `--bench` 时，创建 `perf_out/<root.stem>/` 并调用 `replay.benchmark(save_path=f'perf_out/{root.stem}')`。直接运行 `python prof.py` 只执行回放。`prof.sh` 同样从自身所在目录运行。
 
 ## 调优、采样和导出
@@ -52,10 +89,11 @@ xcu stats -P "$trace" \
 
 ## 发布与验收
 
-独立提取交付时，构建器在启动采样前检查发布目标，在打包前按 [交接清单](profile-workspace.md) 核对运行文件与 Git 提交。将完整工作目录及其中的 `output/` 和 `.tar.gz` 发布到 `-o` 指定的父目录，命名为 `<op>-<完整hash>/`，并生成同名 ZIP。省略 `-o` 时使用 `./profiling_dir/`。
+独立提取交付时，构建器在启动采样前检查发布目标，在打包前按 [交接清单](profile-workspace.md) 核对运行文件与 Git 提交。将完整工作目录及其中的 `output/` 和 `.tar.gz` 发布到 `-o` 指定的父目录，命名为 `<op>-<完整hash>/`，并生成同名 ZIP。省略 `-o` 时使用 `./profiling_dir/`。TritonX 文件名的 hash 对张量只取 shape 和 dtype。不同分布的用例可能同名，遇到已存在的目录或 ZIP 会停止，请为这类用例指定不同的 `-o`。
 
 接入 KernelFDE 优化时，用户提供的源 profiling 工作目录及其 Git 提交构成本轮的 `baseline/`。从该提交派生独立候选并放入同级的 `candidates/`。各方案在自己的 `output/` 和 `perf_out/` 保存复测结果，由 [优化工作流](../../kernel-optimize/references/workflow.md) 规定整轮交付的目录与 ZIP。
 
+- 对比 bench、tune、prof 的用例名称与顺序，检查新增手写用例。覆盖 PT、Excel、混合输入和默认三档，核对原始目录字节不变、采集失败不发布、工作区只含所选 PT。
 - 用单 kernel 和多 kernel 替身用例核对每轮空 cache、先调优并 benchmark、xprof 共用 cache 回放、winner 对账和 xcu CSV 导出。用 `tar -tzf` 确认归档以 `output/` 为顶层，内容与本轮输出一致。
 - 核对发布目录的初始 Git 提交可读，且 `git ls-files` 只包含源码、脚本和运行配置。独立提取 ZIP 解压后也执行相同检查。核对复跑会保留旧 `output/` 与 `perf_out/`，同一分钟内不同秒能分别归档，同秒冲突保持已有结果。模拟 xprof、xcu 或 tar 失败，确认历史归档仍在且本轮未标记为采样成功。
 - 在目标 HCU 上确认 `.perf` 可读取、采样对应的 winner IR，以及发布目录能够直接复跑。

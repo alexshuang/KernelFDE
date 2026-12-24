@@ -8,6 +8,7 @@ import keyword
 import re
 import shlex
 import shutil
+import subprocess
 from pathlib import Path, PurePosixPath
 
 import profile_workspace as workspace
@@ -25,43 +26,98 @@ def _identifier(value: str) -> bool:
     return bool(IDENTIFIER.fullmatch(value)) and not keyword.iskeyword(value)
 
 
-def render(directory: Path, *, tune_module: str, entry: str, fixed_module=None, full_capture=False,
-           environment=(), replace=False) -> None:
-    """Write prof.py and prof.sh in an unsealed directory."""
-    modules = (tune_module,) if fixed_module is None else (tune_module, fixed_module)
-    if not all(_identifier(part) for module in modules for part in module.split(".")) or not _identifier(entry):
-        raise ValueError("Use Python module paths for profiling modules and a Python identifier for --entry")
-    exports = []
-    for assignment in environment:
+def _environment(assignments):
+    values = {}
+    for assignment in assignments:
         name, equals, value = assignment.partition("=")
         if not equals or not IDENTIFIER.fullmatch(name) or any(char in value for char in "\x00\r\n"):
             raise ValueError(f"Expected a one-line NAME=VALUE profiling assignment: {assignment!r}")
-        exports.append(f"export {name}={shlex.quote(value)}")
+        values[name] = value
+    return values
 
-    if workspace._exists(directory / workspace.MANIFEST):
-        raise ValueError("Prepare a fresh baseline to change sealed profiling scripts")
-    directory.mkdir(parents=True, exist_ok=True)
-    workspace._directory(directory)
+
+def _scripts(tune_module, entry, fixed_module, full_capture, environment):
+    modules = (tune_module,) if fixed_module is None else (tune_module, fixed_module)
+    if not all(_identifier(part) for module in modules for part in module.split(".")) or not _identifier(entry):
+        raise ValueError("Use Python module paths for profiling modules and a Python identifier for --entry")
+    exports = [f"export {name}={shlex.quote(value)}" for name, value in environment.items()]
     python = (TEMPLATES / "prof.py.in").read_text(encoding="utf-8")
     shell = (TEMPLATES / "prof.sh").read_text(encoding="utf-8")
     mode = "native" if fixed_module is not None else "tuned"
     dispatch = "all" if full_capture else "filtered"
-    scripts = {
+    return {
         "prof.py": python.replace("@PROFILE_MODULE@", fixed_module or tune_module).replace("@ENTRY@", entry).encode("utf-8"),
         "prof.sh": shell.replace("# @PROFILE_ENV_EXPORTS@\n", "".join(line + "\n" for line in exports))
         .replace("@PROFILE_MODE@", mode).replace("@DISPATCH_MODE@", dispatch).encode("utf-8"),
     }
+
+
+def _install(files, replace):
+    """Preflight all managed files before updating an existing extraction."""
     changes = []
-    for name, data in scripts.items():
-        path = directory / name
+    for path, data in files.items():
         exists = workspace._exists(path)
-        if exists and workspace._regular_file(directory, name).read_bytes() == data:
+        if exists and workspace._regular_file(path.parent, path.name).read_bytes() == data:
             continue
         if exists and not replace:
             raise FileExistsError(f"Use --replace to update the existing template: {path}")
         changes.append((path, data, exists))
     for path, data, exists in changes:
         workspace._write(path, data, replace=exists)
+
+
+def render(directory: Path, *, tune_module: str, entry: str, fixed_module=None, full_capture=False,
+           environment=(), replace=False) -> None:
+    """Write prof.py and prof.sh in an unsealed directory."""
+    scripts = _scripts(tune_module, entry, fixed_module, full_capture, _environment(environment))
+    if workspace._exists(directory / workspace.MANIFEST):
+        raise ValueError("Prepare a fresh baseline to change sealed profiling scripts")
+    directory.mkdir(parents=True, exist_ok=True)
+    workspace._directory(directory)
+    _install({directory / name: data for name, data in scripts.items()}, replace)
+
+
+def install_builder(directory: Path, *, stem, operator, entry, case_source, code=(), runtime=(),
+                    environment=(), full_capture=False, replace=False):
+    """Install a self-contained prof_<stem>.py and its templates in an extraction."""
+    import profile_cases
+
+    directory = workspace._directory(directory.resolve())
+    if workspace._exists(directory / workspace.MANIFEST):
+        raise ValueError("Install the builder in an unsealed extraction, not a profiling baseline")
+    if not _identifier(stem) or not _identifier(entry) or not operator.strip():
+        raise ValueError("Expected an operator name and Python identifiers for --stem and --entry")
+    if case_source not in ("pt", "excel", "synthetic"):
+        raise ValueError("Choose pt, excel or synthetic for --case-source")
+    templates = directory / "profiling_templates"
+    if workspace._exists(templates / workspace.MANIFEST):
+        raise ValueError("Cannot update sealed profiling templates")
+    workspace._regular_file(templates, COLLECTOR)
+    code = list(dict.fromkeys([f"{stem}.py", f"tune_{stem}.py", *code]))
+    runtime = list(dict.fromkeys([f"bench_{stem}.py", "requirements.txt", *runtime]))
+    for name in code + runtime:
+        parts = workspace._required_parts(name)
+        if (parts[0].lower() in ("profiling_templates", "dump_dir", "inputs")
+                or name.lower().endswith(".pt") or name in (*GENERATED, COLLECTOR, f"prof_{stem}.py")):
+            raise ValueError(f"Unexpected source or runtime file: {name}")
+        workspace._regular_file(directory, name)
+    if set(code) & set(runtime):
+        raise ValueError("Declare each file as either code or runtime")
+    env = _environment(environment)
+    cases, defaults = profile_cases.catalog(directory, stem, env)
+    bindings = profile_cases.bind_recordings(directory, entry, cases, defaults) if case_source == "pt" else {}
+    config = {"stem": stem, "entry": entry, "operator": operator, "case_source": case_source,
+              "code": code, "runtime": runtime, "templates": [*GENERATED, COLLECTOR],
+              "environment": env, "bindings": bindings}
+
+    scripts = _scripts(f"tune_{stem}", entry, None, full_capture, env)
+    _install({
+        directory / f"prof_{stem}.py": (SCRIPTS / "profile_cases.py").read_bytes(),
+        templates / "builder.json": workspace._json_bytes(config),
+        templates / "capture_case.py": (TEMPLATES / "capture_case.py").read_bytes(),
+        **{templates / name: (SCRIPTS / name).read_bytes() for name in HELPERS},
+        **{templates / name: data for name, data in scripts.items()},
+    }, replace)
 
 
 def prepare(source: Path, destination: Path, *, tune_module: str, fixed_module=None, frozen_configs=None,
@@ -164,6 +220,15 @@ def main() -> None:
     renderer.add_argument("directory", type=Path)
     renderer.add_argument("--entry", required=True)
     renderer.add_argument("--replace", action="store_true")
+    package = commands.add_parser("builder", help="install prof_<stem>.py in an extracted operator package")
+    package.add_argument("directory", type=Path)
+    package.add_argument("--stem", required=True)
+    package.add_argument("--operator", required=True)
+    package.add_argument("--entry", required=True)
+    package.add_argument("--case-source", choices=("pt", "excel", "synthetic"), required=True)
+    package.add_argument("--code", action="append", default=[], help="additional operator module")
+    package.add_argument("--runtime", action="append", default=[], help="additional runtime file")
+    package.add_argument("--replace", action="store_true")
     builder = commands.add_parser("prepare", help="publish a new sealed baseline with tracked profiling scripts")
     builder.add_argument("source", type=Path)
     builder.add_argument("destination", type=Path)
@@ -177,6 +242,7 @@ def main() -> None:
     builder.add_argument("--frozen-configs", type=Path)
     for command in (renderer, builder):
         command.add_argument("--tune-module", required=True)
+    for command in (renderer, builder, package):
         command.add_argument("--env", action="append", default=[], help="profiling environment NAME=VALUE")
         command.add_argument("--full-capture", action="store_true", help="capture all xprof dispatches")
     args = parser.parse_args()
@@ -185,6 +251,10 @@ def main() -> None:
         if args.command == "render":
             render(args.directory, tune_module=args.tune_module, entry=args.entry, environment=args.env,
                    full_capture=args.full_capture, replace=args.replace)
+        elif args.command == "builder":
+            install_builder(args.directory, stem=args.stem, operator=args.operator, entry=args.entry,
+                            case_source=args.case_source, code=args.code, runtime=args.runtime,
+                            environment=args.env, full_capture=args.full_capture, replace=args.replace)
         else:
             manifest = prepare(
                 args.source, args.destination, tune_module=args.tune_module, environment=args.env,
@@ -193,7 +263,7 @@ def main() -> None:
                 input_shapes=json.loads(args.input_shapes.read_bytes()) if args.input_shapes else None,
             )
             print(json.dumps(manifest, sort_keys=True))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 
 

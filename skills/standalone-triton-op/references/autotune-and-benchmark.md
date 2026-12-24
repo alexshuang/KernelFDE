@@ -30,6 +30,8 @@
 
 先完成 bench，再从其副本生成 tune。两个文件分别拥有本地 `@triton.testing.perf_report` benchmark 和 CLI。共享 bench 中的 CASES 与输入 helper，并保留相同的 case 筛选、报告单位和分位数。将 bench 的报告默认指向推理入口，将 tune 的报告默认指向本地调优入口。正确性检查可共享 reference，并把 tune 中实际的 `best_config` 作为参考参数，例如 FP8 的分块大小。
 
+prof 也从 bench 读取合并后的 `CASES`。需要采集新 PT 时，`bench.make_inputs(spec)` 应返回公开入口的关键字参数字典或 `(args, kwargs)`。若现有构造器还返回参考数据等辅助值，在 bench 中提供 `profile_inputs(spec)` 复用构造器并按上述格式提取实参。仅在独立采集时用 `tritonx.dump_inputs` 包装 tune 的公开入口，保持 bench、tune 计时路径不变。用例导出接口见 [单 PT profiling](profiling.md)。
+
 在 tune 模块顶层直接导入并包装 JIT kernel，使用本地同名变量。复制目标入口及派发、launch 调用链，令调优路径只经过本地 launcher。测试导入 tune 前后推理模块继续使用原 JIT 绑定。直接验证包装结果能够 launch 及提供所需 `best_config`，兼容两种调优器接口。
 
 候选列表中把参数域分开。在构造新候选时每个参数使用自己的列表推导 `for`，之后改一个域即可调整全部组合。比如 decode stage 2 的 HIP 搜索有 100 个候选。

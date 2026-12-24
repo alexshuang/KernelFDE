@@ -39,7 +39,7 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 
 | 技能 | 输入与交付 |
 |---|---|
-| [提取算子](skills/standalone-triton-op/SKILL.md) | 从源码提取独立算子，生成 benchmark、autotune 和回放脚本。有原始 PT 时生成可在 HCU 上运行的 profiling 目录。 |
+| [提取算子](skills/standalone-triton-op/SKILL.md) | 从源码提取独立算子，支持按目标从 shape Excel 或 PT 构造用例。benchmark、autotune 和 HCU profiling 共用同一组用例。有原始 PT 时另提供回放脚本。 |
 | [从 Excel 生成 SGLang 复现脚本](skills/sglang-bench-from-xlsx/SKILL.md) | 提取模型参数和算子输入，生成支持 Triton、FA3、分块 prefill 和按需 TritonX 采集的脚本。 |
 | [优化算子](skills/kernel-optimize/SKILL.md) | GPU kernel 优化入口。按设备与工具链选择分析资料，提出候选，维护逐轮日志和复测。 |
 | [部署算子](skills/kernel-deploy/SKILL.md) | 从优化包首次发布或增量合并到算子库，生成独立 benchmark 用例、部署补丁和记录。首版支持 `decode_attention_fwd`。 |
@@ -47,12 +47,18 @@ FDE(Forward Deployed Engineer)原指嵌入客户现场、把产品落地的工�
 
 优化 kernel 时，只需引用 `@skills/kernel-optimize/SKILL.md` 并给出源码或 profiling 目录。识别为 HCU Triton 后，入口会指示 Codex 读取 HCU Triton 优化技能和匹配的参考。已将技能部署到 Codex 可发现的位置时，可以直接使用 `$kernel-optimize`。
 
+### 用 shape Excel 提取算子
+
+调用 `standalone-triton-op` 时指定目标算子、源码和工作簿。例如「从这个源码提取 attention 入口 `triton_fp8_attention_fwd`，用附件 Excel 构造 CASES」。仅解析目标行的 shape。用例写入 bench，tune 和 prof 共用，运行时无需 Excel。换表时再次提供目标、已有提取目录和新表。
+
+Excel 与 PT 同传时，Excel 决定默认用例，PT 补充兼容的输入信息并保留回放能力。Excel 功能在提取端复用同级 `sglang-bench-from-xlsx` 的读取器。详见[目标筛选、选样与换表](skills/standalone-triton-op/references/excel-inputs.md)。
+
 ### 常规优化
 
 默认只读 `skills/`。首次优化新算子、更换 PT、分析回传、自动或手动候选晋级、整理基线演进和总结结果都保持只读。没有专用技能时，继续依据源码和 profiling 优化。主机执行技能脚本用 `python -B`，避免在技能目录生成字节码缓存。
 
-1. 提取算子。提供源文件、入口符号和可用的 PT dump。已有独立算子包时，可从现有包生成 profiling 目录。
-2. 在 HCU 上用 `python prof_<stem>.py -p <hash>` 生成并运行单 PT 环境。仓库中的 [profiling 生成器](skills/standalone-triton-op/scripts/render_profiling.py) 提供共享 `prof.py` 和 `prof.sh` 模板。目录包含源码和脚本的 Git 提交、`inputs/` 和 `profile-manifest.json`。`xcu stats` 导出的 kernel metrics 展平到 `output/`，同时保留可用的派发耗时表和导出记录。 [XCompute profiling 分析](skills/hcu-triton-optimization/references/xcompute-profiling.md)
+1. 提取算子。提供源文件和入口符号，可附 shape Excel 或 PT dump。新提取包用 `python prof_<stem>.py --list-cases` 查看 bench 中的最终用例名。原始 PT 仍用 `replay_<stem>.py -p <hash>` 回放。
+2. 在 HCU 上用 `python prof_<stem>.py --case <用例名> [-o <父目录>]` 为一个用例生成并运行[单 PT profiling 环境](skills/standalone-triton-op/references/profiling.md)。有原始 PT 绑定的用例复制对应文件，其余用例按 bench 规格单独采集。目录包含源码和脚本的 Git 提交、`inputs/` 和 `profile-manifest.json`。`xcu stats` 导出的 kernel metrics 展平到 `output/`，同时保留可用的派发耗时表和导出记录。 [XCompute profiling 分析](skills/hcu-triton-optimization/references/xcompute-profiling.md)
 3. 把初始 profiling ZIP 或 `*-return.zip` 交给 Codex。从通过数值校验且耗时下降超过 3% 的可比候选中选最快的作为新基线，沿用其已测配置。在新基线上逐项重放其他达标改动，再根据新基线的实测热点提出新候选。交付包使用新的 `<输入标识>-<时间戳>.zip`。
 4. 在 HCU 上解压整轮并运行 `python3 run_round.py`。先跑所有方案的 benchmark 和随包数值校验，再按 `-p` / `--profile-level` 采样候选。`1` 为默认值，只采样最快的达标候选。`2` 采样所有达标候选。`3` 采样所有数值校验通过的候选。加 `--hbm-bandwidth` 可先测 HBM。汇总记录 Git 提交和运行 ID，回传同目录的 `<输入标识>-<时间戳>-return.zip`。 [算子优化工作流](skills/kernel-optimize/references/workflow.md)
 
