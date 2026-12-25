@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from module_profile import PROFILE_FIELDS, TRITON_FIELDS
+from module_profile import DSA_FIELDS, PROFILE_FIELDS, TRITON_FIELDS, dsa_fields
 
 
 # The first three columns identify one publication even when a package contains
@@ -23,19 +23,19 @@ BENCHMARK = COMMON + (
     "kv_dtype", "repeat", "measured_forwards", "samples", "mean_ms", "median_ms", "status",
     "reason", "capture", "profile", "profile_forwards", "target_status", "target_reason",
     "target_implementations", "result_dir",
-)
+) + DSA_FIELDS
 PROFILE = COMMON + (
     "round", "substep", "trace", "target_status", "target_reason",
-) + tuple(PROFILE_FIELDS)
+) + tuple(PROFILE_FIELDS) + DSA_FIELDS
 KERNEL_KEY = ("implementation", "host_function", "logical_kernel", "kernel", "device")
 KERNEL = COMMON + KERNEL_KEY + (
     "calls", "total_us", "mean_us", "profile_forwards", "active_forwards", "target_status",
-)
+) + DSA_FIELDS
 TRITON_KEY = (
     "case_id", "row", "module", "phase", "backend", "batch", "q_len", "kv_len",
     "history_len", "actual_q_lens", "actual_kv_lens", "host_function", "logical_kernel",
     "kernel", "device", "implementation",
-)
+) + DSA_FIELDS
 TRITON_SUMMARY = TRITON_KEY + ("calls", "total_us", "mean_us")
 
 
@@ -61,13 +61,19 @@ def _write(path, fields, rows, *, append_run=None):
                 # for all the columns of each previous profiler event.
                 with path.open("r", newline="", encoding="utf-8-sig") as src:
                     reader = csv.reader(src)
-                    if tuple(next(reader, ())) != fields:
+                    header = tuple(next(reader, ()))
+                    # Older publications lack exactly the appended dispatch columns.
+                    # Preserve those rows without inventing a backend for them.
+                    if header != fields and header + DSA_FIELDS != fields:
                         raise ValueError(f"Unexpected CSV columns in {path}")
+                    extra = [""] * (len(fields) - len(header))
                     history = csv.writer(out)
                     for old in reader:
                         if tuple(old[:3]) == append_run:
                             return
-                        history.writerow(old)
+                        if len(old) != len(header):
+                            raise ValueError(f"Malformed historical CSV row in {path}")
+                        history.writerow(old + extra)
             writer.writerows(rows)
         os.replace(tmp.name, path)
     finally:
@@ -136,15 +142,17 @@ def _benchmark(folder, plan, index, case, result):
         profile=result.get("profile"), profile_forwards=len(result.get("traces", ())),
         target_status=target_status, target_reason=target_reason,
         target_implementations=",".join(sorted(implementations)), result_dir=str(folder),
+        **dsa_fields(case, runtime),
     )
 
 
 def _profiles(benchmarks, by_id):
     for bench in benchmarks:
-        common = {k: bench[k] for k in COMMON}
+        common = {k: bench[k] for k in COMMON + DSA_FIELDS}
         for t in by_id[bench["case_id"]].get("traces", ()):
             if not t.get("profile_csv"):
                 continue
+            common.update(t.get("dispatch", {}))
             for row in _rows(Path(t["profile_csv"]), PROFILE_FIELDS):
                 yield dict(common, **row, round=t["round"], substep=t["substep"],
                            trace=t["trace"], target_status=t.get("target_status", "UNVERIFIED"),
@@ -177,10 +185,10 @@ def _kernels(profiles, benchmarks):
         if not all(event) or not row["kernel"] or not math.isfinite(duration) or duration <= 0:
             raise ValueError(f"Invalid target event {event}")
         seen.add(event)
-        key = (row["case_id"], *(row[k] for k in KERNEL_KEY))
+        key = (row["case_id"], *(row[k] for k in KERNEL_KEY + DSA_FIELDS))
         if key not in stats:
             bench = benchmarks[row["case_id"]]
-            stats[key] = {**{k: row[k] for k in COMMON + KERNEL_KEY},
+            stats[key] = {**{k: row[k] for k in COMMON + KERNEL_KEY + DSA_FIELDS},
                           "target_status": bench["target_status"],
                           "profile_forwards": bench["profile_forwards"],
                           "calls": 0, "total_us": 0.0, "traces": set()}

@@ -58,6 +58,170 @@ class BackendSelection(unittest.TestCase):
             self.assertEqual(module_runner.main(self.args(*flags, "--dry-run")), 0)
         return json.loads(output.getvalue())
 
+    def glm_only(self):
+        self.cfg.update(cases=[self.cfg["cases"][1]], capture_attention=True, dsa_choices={
+            "dsa_prefill_backend": ["flashmla_auto", "triton_sparse_mla", "triton"],
+            "dsa_decode_backend": ["flashmla_kv", "triton"],
+        })
+
+    def test_profile_switches_on_login_node_argparse(self):
+        # Restrict the launcher's view of argparse without changing the stdlib
+        # module that the installed ArgumentParser uses internally.
+        cli = module_runner.argparse
+
+        class LegacyParser(cli.ArgumentParser):
+            @property
+            def parse_intermixed_args(self):
+                raise AttributeError("unavailable")
+
+        self.glm_only()
+        for parser in (cli.ArgumentParser, LegacyParser):
+            legacy = NS(ArgumentParser=parser, RawDescriptionHelpFormatter=cli.RawDescriptionHelpFormatter,
+                        SUPPRESS=cli.SUPPRESS)
+            with patch.object(module_runner, "argparse", legacy):
+                with redirect_stdout(io.StringIO()) as text, self.assertRaises(SystemExit) as exit_code:
+                    module_runner.parse(self.args("-h"))
+                self.assertEqual(exit_code.exception.code, 0)
+                self.assertIn("--no-profile", text.getvalue())
+                for flags, expected in (([], True), (["--profile"], True), (["--no-profile"], False),
+                                        (["--profile", "--no-profile"], False),
+                                        (["--no-profile", "--profile"], True)):
+                    with self.subTest(parser=parser, flags=flags):
+                        self.assertIs(self.dry_run("dsa", "triton,triton", *flags)["profile"], expected)
+
+    def test_dsa_omissions_are_absent_at_the_python_api(self):
+        from module_sglang import _server_options
+        self.glm_only()
+        fields = self.cfg["dsa_choices"]
+        tests = [
+            ([], {}), (["dsa"], {}), (["--attention-backend", "dsa"], {}),
+            (["--no-dump", "--no-profile"], {}),
+            (["--dsa-prefill-backend", "triton"], {"dsa_prefill_backend": "triton"}),
+            (["dsa", "--dsa-decode-backend", "triton"], {"dsa_decode_backend": "triton"}),
+            (["dsa", "triton,triton"], dict.fromkeys(fields, "triton")),
+        ]
+        for flags, expected in tests:
+            with self.subTest(flags=flags):
+                args, _, groups = module_runner.parse(self.args(*flags))
+                item = groups[0][0]
+                options = _server_options(item, "dsa", 17, "dummy")
+                self.assertEqual({k: options[k] for k in fields if k in options}, expected)
+                self.assertEqual(args.dsa_options, expected)
+                self.assertEqual(options["attention_backend"], "dsa")
+
+    def test_dsa_release_without_triton_and_missing_backend_prefix(self):
+        self.glm_only()
+        self.cfg["dsa_choices"] = {
+            "dsa_prefill_backend": ["flashmla_auto", "flashmla_sparse"],
+            "dsa_decode_backend": ["flashmla_kv", "flashmla_sparse"],
+        }
+        self.assertEqual(self.dry_run()["dsa_options"], {})
+        self.assertEqual(self.dry_run("dsa")["dsa_options"], {})
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+            module_runner.parse(self.args("-h"))
+        self.assertIn("does not support Triton", out.getvalue())
+        self.assertNotIn("dsa triton,triton", out.getvalue())
+        for flags, message in [(["triton,triton"], "expected dsa PREFILL,DECODE"),
+                               (["dsa", "triton,triton"], "does not support the requested DSA options")]:
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+                module_runner.parse(self.args(*flags))
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn(message, err.getvalue())
+
+    def test_installed_dsa_choices_override_generated_options_in_both_directions(self):
+        self.glm_only()
+        package = self.root / "python/sglang"
+        (package / "srt").mkdir(parents=True)
+        (package / "__init__.py").write_text("raise AssertionError('device imports are not allowed')")
+        os.environ["SGLANG_ROOT"] = str(self.root)
+        fields = package / "srt/server_args.py"
+        source = ("DSA_CHOICES = ['flashmla_kv']\nclass ServerArgs:\n"
+                  "    dsa_prefill_backend: A[str, Arg(choices=DSA_CHOICES)] = None\n"
+                  "    dsa_decode_backend: A[str, Arg(choices=DSA_CHOICES)] = None\n")
+        fields.write_text(source)
+        self.assertEqual(self.dry_run()["dsa_options"], {})
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+            module_runner.parse(self.args("-h"))
+        self.assertIn("does not support Triton", out.getvalue())
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            module_runner.parse(self.args("dsa", "triton,triton"))
+        self.assertIn("lacks a selectable Triton DSA decode backend", err.getvalue())
+        self.cfg["dsa_choices"] = dict.fromkeys(self.cfg["dsa_choices"], ["flashmla_kv"])
+        fields.write_text(source.replace("'flashmla_kv'", "'flashmla_kv', 'triton'"))
+        self.assertEqual(self.dry_run("dsa", "triton,triton")["dsa_options"],
+                         dict.fromkeys(self.cfg["dsa_choices"], "triton"))
+
+    def test_dsa_pair_shorthand_and_malformed_values(self):
+        self.glm_only()
+        short = self.dry_run("dsa", "triton,triton")
+        self.assertEqual(short, self.dry_run("--attention-backend", "dsa", "--dsa-decode-backend",
+                                             "triton", "--dsa-prefill-backend", "triton"))
+        self.assertEqual(short, self.dry_run("dsa", "triton,triton", "--dsa-decode-backend", "triton"))
+        self.assertEqual(short["groups"][0]["cases"][0]["launch_scopes"],
+                         ["sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode:"
+                          "triton_sparse_mla_decode_splitk"])
+        incompatible = self.dry_run("dsa", "triton_sparse_mla,triton")
+        self.assertEqual(incompatible["initialization_count"], 0)
+        self.assertIn("CUDA", incompatible["groups"][0]["cases"][0]["unsupported_reason"])
+        for flags in (["dsa", "triton"], ["dsa", ""], ["dsa", ",triton"], ["dsa", "triton,"],
+                      ["dsa", "triton,triton,extra"], ["dsa", "typo,triton"],
+                      ["dsa", "triton,triton_sparse_mla"], ["triton", "triton,triton"],
+                      ["dsa", "triton,triton", "--dsa-decode-backend", "flashmla_kv"],
+                      ["--dsa-prefill-backend", "triton", "--dsa-prefill-backend", "flashmla_auto"]):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                module_runner.parse(self.args(*flags))
+
+    def test_resolved_dsa_targets_follow_substep_without_mutating_requests(self):
+        self.glm_only()
+        args, _, _ = module_runner.parse(self.args())
+        runtime = dict(phase="unrelated", dsa_prefill_backend="triton", dsa_decode_backend="triton")
+        for dump in (False, True):
+            cases = []
+            for phase in ("target_verify", "draft_decode", "draft_extend"):
+                candidates = [dict(optional=True, function="flash_mla_with_kvcache")]
+                cases.append(dict(phase=phase, stage="decode", profile_targets=candidates,
+                                  targets_to_capture=candidates if dump else []))
+            with (patch("module_models.glm_dsa.preflight"), patch("module_worker.Capture") as capture):
+                module_worker._capture_for_group(cases, args, runtime)
+                self.assertEqual(len(capture.call_args.args[0]), 3 if dump else 0)
+            for item in cases:
+                self.assertNotIn("dsa_decode_backend", item)
+                expected = ("triton_sparse_mla_decode_splitk" if item["phase"] == "draft_decode"
+                            else "triton_sparse_mla_fwd")
+                self.assertEqual(item["profile_targets"][0]["function"], expected)
+                self.assertEqual(bool(item["targets_to_capture"]), dump)
+
+    def test_check_sparse_capture_against_excel_axes(self):
+        c = dict(case("glm"), backend="dsa", head_dim=576)
+        tensors = dict(q_nope=dict(shape=[2, 2, 512]), q_rope=dict(shape=[2, 2, 64]),
+                       indices=dict(shape=[2, 1, 2048]), kv=dict(shape=[4096, 1, 576], dtype="float8_e4m3fn"))
+        samples = [dict(host_function="triton_sparse_mla_fwd", tensors=tensors)]
+        module_worker._check_capture(c, {"query_lens": [1, 1]}, samples)
+        tensors["q_rope"]["shape"][2] = 128
+        with self.assertRaisesRegex(RuntimeError, "q_rope"):
+            module_worker._check_capture(c, {"query_lens": [1, 1]}, samples)
+
+    def test_offline_help_reports_only_applicable_options(self):
+        self.glm_only()
+        for family in ("glm", "v4", "qwen"):
+            if family != "glm":
+                self.cfg.pop("dsa_choices", None)
+                self.cfg["cases"] = [case(family)]
+            for flag in ("-h", "--help"):
+                with redirect_stdout(io.StringIO()) as text, self.assertRaises(SystemExit) as exit_code:
+                    module_runner.parse(self.args(flag))
+                self.assertEqual(exit_code.exception.code, 0)
+                self.assertIn("decode_shape.sh", text.getvalue())
+                self.assertNotIn("decode_shape.json", text.getvalue())
+                self.assertNotIn("--worker", text.getvalue())
+                self.assertEqual("--dsa-decode-backend" in text.getvalue(), family == "glm")
+                self.assertEqual("triton_sparse_mla" in text.getvalue(), family == "glm")
+            if family != "glm":
+                for flags in (["dsv4" if family == "v4" else "fa3", "triton,triton"],
+                              ["--dsa-prefill-backend", "triton"]):
+                    with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        module_runner.parse(self.args(*flags))
+
     def test_automatic_selection_splits_groups_and_filters_targets(self):
         self.cfg["dump_targets"] = [dict(module="example", backend=b, function=b + "_op")
                                     for b in ("triton", "fa3", "dsa", "dsv4")]
@@ -214,7 +378,7 @@ class BackendSelection(unittest.TestCase):
                   patch("module_sglang.Session") as session,
                   redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
                 module_worker.execute(groups[0], args, self.root)
-                pre.assert_called_once_with("dsa")
+                pre.assert_called_once_with("dsa", groups[0][0])
                 session.assert_not_called()
         for line in (self.root / "cases.jsonl").read_text(encoding="utf-8").splitlines():
             result = json.loads(line)

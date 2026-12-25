@@ -65,6 +65,25 @@ def make_case(ratio=0, phase="prefill", dump=True):
 
 
 class HcuFlashMLA(unittest.TestCase):
+    def test_new_hcu_bf16_gather_default_only_changes_for_triton(self):
+        for selector, explicit, initial in (("auto", False, True), ("triton", False, True),
+                                            ("triton", True, False), ("triton", True, True)):
+            with self.subTest(selector=selector, explicit=explicit, initial=initial), runtime(selector):
+                value = [initial]
+                setter = Mock(side_effect=lambda x: value.__setitem__(0, x))
+                envs = sys.modules["sglang.srt.environ"].envs
+                envs.SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA = NS(
+                    is_set=lambda: explicit, get=lambda: value[0], set=setter)
+                if selector == "triton" and explicit and initial:
+                    with self.assertRaisesRegex(NotImplementedError, "BF16_FLASH_MLA=0"):
+                        v4.preflight()
+                else:
+                    v4.preflight()
+                if selector == "triton" and not explicit:
+                    setter.assert_called_once_with(0)
+                else:
+                    setter.assert_not_called()
+
     def test_original_dispatch_on_hcu_default_and_other_hip(self):
         for selector, hcu in (("kernel", True), ("triton", False)):
             with self.subTest(selector=selector), runtime(selector, hcu) as kernel:

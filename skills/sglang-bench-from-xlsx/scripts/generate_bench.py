@@ -59,6 +59,7 @@ def emit(directory, sheets):
 
 
 def compile_book(path, args, tree):
+    from module_models.glm_dsa import dsa_choices
     from module_plan import plan_workbook
     from module_native import bind
     from module_schedule import prefill_selection
@@ -79,6 +80,8 @@ def compile_book(path, args, tree):
                      directory_package=args.workbook.is_dir(),
                      capture_attention=args.capture_attention, dump_targets=targets)
         cases = sheet["cases"]
+        if tree is not None and any(c["family"] == "glm" for c in cases):
+            sheet["dsa_choices"] = dsa_choices(tree)
         if len({c["id"] for c in cases}) != len(cases):
             raise ValueError(f"{path.name}/{stem}: duplicate case ID")
         for c in cases:

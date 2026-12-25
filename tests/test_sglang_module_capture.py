@@ -130,6 +130,14 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue((self.root / "prefill" / "inputs" / pt.name).is_file())
         self.assertEqual({p.name for p in self.root.iterdir()}, {"decode", "prefill"})
 
+    def test_capture_records_runtime_source_after_compatible_change(self):
+        runner = self.install("attn")
+        case = dict(self.case, native={"class_name": "Native", "source": {"sha256": "generated"}},
+                    runtime_native_sha256="installed")
+        with runner.measure(case, self.step):
+            self.module.attn(11)
+        self.assertEqual(runner.records[0]["native_sha256"], "installed")
+
     def test_native_hit_without_a_valid_sidecar_never_invents_layout(self):
         runner = self.install("attn")
         pt = capture._native_path(self.root / "decode", self.original, dict(pos=11))

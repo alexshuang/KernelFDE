@@ -20,8 +20,8 @@ from module_replay import (
 )
 
 
-def attention_targets(backend, phase, family=None):
-    """DAS 0.5.18 lookup sites, including imports bound by the FA3 consumer."""
+def attention_targets(backend, phase, family=None, case=None):
+    """Native attention lookup sites, including imports bound by the FA3 consumer."""
     candidates = []
 
     def add(module, *symbols):
@@ -36,7 +36,7 @@ def attention_targets(backend, phase, family=None):
 
     if backend == "dsa":
         from module_models import glm_dsa
-        return glm_dsa.attention_targets(phase)
+        return glm_dsa.attention_targets(phase, case)
     if backend == "dsv4":
         from module_models import deepseek_v4
         return deepseek_v4.attention_targets(phase)
@@ -244,7 +244,7 @@ class Capture:
                 call[field] = case[field]
         if "native" in case:
             call["native_class"] = case["native"]["class_name"]
-            call["native_sha256"] = case["native"]["source"]["sha256"]
+            call["native_sha256"] = case.get("runtime_native_sha256", case["native"]["source"]["sha256"])
         # Grouped draft_decode and draft_extend share a runner. Only enable
         # the entry points requested for this case, even if more are installed.
         active = self._targets(case)
@@ -346,7 +346,8 @@ class Capture:
         if var_keyword:
             info["var_keyword"] = var_keyword
         name = event.key.split(":")[-1]
-        if name.startswith("fused_gather_attn_decode_dsv4"):
+        if (name.startswith("fused_gather_attn_decode_dsv4")
+                or name in ("triton_sparse_mla_fwd", "triton_sparse_mla_decode_splitk")):
             validate_indices(bound.arguments, var_keyword, name)
         layout = describe(bound.arguments)
         probe = self._trace.probe

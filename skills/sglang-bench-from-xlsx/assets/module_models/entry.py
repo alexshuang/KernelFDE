@@ -1,10 +1,12 @@
 """One native SGLang module. The external model only owns its call boundary."""
 
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 
 from module_native import adapter_for
-from module_source import load_native
+from module_source import BATCH_RESIDUAL, load_native
 
 
 def describe_tensor(x):
@@ -21,7 +23,27 @@ class XlsxModuleForCausalLM(nn.Module):
         case = config.workload
         self.adapter = adapter_for(case["family"])
         cls, self.provenance = load_native(case["native"])
-        self.layer = self.adapter.build(cls, case, quant_config, prefix)
+        self.final_read = self.residual_batch = None
+        stack = nullcontext()
+        if self.provenance.get("layer_stack"):
+            # Isolated construction bypasses DAS make_layers(). Bind its stages
+            # using the same one-stack context, including EAGLE's parent layer.
+            from sglang.srt.layers.layer_boundary import layer_stack
+            from sglang.srt.layers.layer_boundary.residual import batch
+
+            if case["family"] == "v4" and self.provenance["actual_class"] in (
+                    "DeepseekV4CudaDecoderLayer", "DSparkV4CudaStage"):
+                from sglang.srt.models.deepseek_v4_boundary import FinalRead
+                self.final_read = FinalRead()
+                self.residual_batch = batch
+            elif self.provenance["class_name"] in BATCH_RESIDUAL:
+                self.residual_batch = batch
+            stack = layer_stack(final_read=self.final_read)
+        # The adapter uses this installation's communicator and residual API.
+        # Do not merge generated flags into older sources that lack layer_stack.
+        runtime = dict(case, native=dict(case["native"], source=self.provenance))
+        with stack:
+            self.layer = self.adapter.build(cls, runtime, quant_config, prefix)
         if type(self.layer) is not cls or getattr(self.layer.forward, "__func__", None) is not cls.forward:
             raise NotImplementedError("Expected the original native layer and its unmodified forward")
         self.observed = {}
@@ -68,12 +90,36 @@ class XlsxModuleForCausalLM(nn.Module):
         for x, original in self._snapshots:
             x.copy_(original)
 
+    def _invoke(self, positions, forward_batch):
+        batch = self.residual_batch
+        if batch is None:
+            return self.adapter.invoke(self.layer, self.inputs, positions, forward_batch)
+        # Updated DAS layers read their residual from the batch. The residual
+        # tensor still belongs to the same synthetic handoff and is restored
+        # alongside hidden_states before each benchmark/profile/dump forward.
+        inputs = self.inputs.copy()
+        residual = inputs.pop("residual", None)
+        if residual is None:
+            batch.start(forward_batch)
+        else:
+            from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
+            from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+            inputs["hidden_states"], forward_batch.residual_stream = ResidualStream.from_handoff(
+                inputs["hidden_states"], residual, PLAIN_ADD)
+        try:
+            hidden = self.adapter.invoke(self.layer, inputs, positions, forward_batch)
+            if self.final_read is not None:
+                return batch.read_output(hidden, forward_batch, self.final_read, None)
+            return batch.fold(hidden, forward_batch)
+        finally:
+            batch.clear(forward_batch)
+
     def forward(self, input_ids, positions, forward_batch, **kwargs):
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
         if self.inputs is None:
             raise RuntimeError("native module invoked before its inputs were prepared")
-        hidden = self.adapter.invoke(self.layer, self.inputs, positions, forward_batch)
+        hidden = self._invoke(positions, forward_batch)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
 
 

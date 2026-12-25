@@ -10,11 +10,41 @@ import sys
 
 from module_launch import LaunchProbe
 
+PUBLIC_HOST_POLICY = "nearest_public"
+
 
 def _function(obj):
     if not inspect.isfunction(obj):
         return None
     return inspect.unwrap(obj)
+
+
+def _public_function(obj):
+    fn = _function(obj)
+    if not inspect.isfunction(fn) or fn.__name__.startswith("_") or "<locals>" in fn.__qualname__:
+        return None
+    return fn
+
+
+def public_host_frame(frame, boundary):
+    """Find the innermost public module function in this observer's scope.
+
+    Resolve each launch on its live stack. A private helper (notably the
+    softmax reduction) can be shared by normal and grouped decode. Use the
+    defining function's name, not an import alias or the kernel's name.
+    Callers must not retain the returned frame.
+    """
+    while frame is not None and frame.f_globals is not boundary:
+        code, namespace = frame.f_code, frame.f_globals
+        name = code.co_name
+        if name.isidentifier() and not name.startswith("_"):
+            module = sys.modules.get(namespace.get("__name__"))
+            if module is not None and vars(module) is namespace:
+                fn = _public_function(namespace.get(name))
+                if fn is not None and fn.__code__ is code:
+                    return frame
+        frame = frame.f_back
+    return None
 
 
 class HostCatalog:
@@ -31,6 +61,7 @@ class HostCatalog:
         self.functions[key] = fn
         sites = self.bindings.setdefault(key, set())
         sites.add((module, name))
+        original = getattr(sys.modules[module], name)
         for namespace in namespaces:
             owner = namespace.get("__name__")
             if not owner or owner not in sys.modules:
@@ -38,7 +69,7 @@ class HostCatalog:
             # Include renamed from-imports, even if the original module's
             # symbol and the consumer were imported at different times.
             for alias, value in list(namespace.items()):
-                if value is fn:
+                if value is fn or value is original:
                     sites.add((owner, alias))
         return key
 
@@ -47,40 +78,34 @@ class HostCatalog:
         for spec in scopes.values():
             for host in spec.get("host_candidates", ()):
                 name, module = host["function"], host["module"]
-                if f"{module}:{name}" in self.functions:
+                if name.startswith("_") or f"{module}:{name}" in self.functions:
                     continue
-                fn = _function(getattr(sys.modules.get(module), name, None))
+                fn = _public_function(getattr(sys.modules.get(module), name, None))
                 if fn is not None:
                     self._register(module, name, fn, (vars(sys.modules[m]) for m in
                                    host.get("aliases", ()) if m in sys.modules))
 
     def locate(self, frame, active=None):
-        # Some DAS launch sites are zero-argument local functions, e.g.
-        # dual_scope.<locals>.run_kernel. Walk to their enclosing, importable
-        # host, stopping at our own boundary instead of recording the runner.
-        while frame is not None and frame.f_globals is not globals():
-            code, namespace = frame.f_code, frame.f_globals
-            module, name = namespace.get("__name__"), code.co_name
-            fn = _function(namespace.get(name))
-            if module in sys.modules and fn is not None and getattr(fn, "__code__", None) is code:
-                key = f"{module}:{name}"
-                if key != active:
-                    callers = []
-                    caller = frame.f_back
-                    while caller is not None and caller.f_globals is not globals():
-                        callers.append(caller.f_globals)
-                        parent = caller.f_globals.get("__name__")
-                        outer = f"{parent}:{caller.f_code.co_name}"
-                        # A low-overhead launcher can simply delegate. Avoid
-                        # serializing its large KV a second time on every round.
-                        if outer in self.functions and outer != key:
-                            self.delegates.add(outer)
-                        caller = caller.f_back
-                    self._register(module, name, fn, callers)
-                self.direct.add(key)
-                return key
-            frame = frame.f_back
-        return None
+        host = public_host_frame(frame, globals())
+        if host is None:
+            return None
+        module, name = host.f_globals["__name__"], host.f_code.co_name
+        key = f"{module}:{name}"
+        if key != active:
+            callers = []
+            caller = host.f_back
+            while caller is not None and caller.f_globals is not globals():
+                callers.append(caller.f_globals)
+                parent = caller.f_globals.get("__name__")
+                outer = f"{parent}:{caller.f_code.co_name}"
+                # A low-overhead launcher can simply delegate. Avoid
+                # serializing its large KV a second time on every round.
+                if outer in self.functions and outer != key:
+                    self.delegates.add(outer)
+                caller = caller.f_back
+            self._register(module, name, _function(host.f_globals[name]), callers)
+        self.direct.add(key)
+        return key
 
     @contextmanager
     def pass_through(self, scopes, capture=None):
@@ -114,6 +139,7 @@ class Invocation:
         if not self.kernels:
             problems.append("No observable Triton launch in this host invocation")
         return dict(host_function=self.key.split(":")[-1], launch_scope=self.scope,
+                    host_policy=PUBLIC_HOST_POLICY,
                     kernels=self.kernels, kernels_verified=not problems,
                     kernel_verification_reason="; ".join(dict.fromkeys(problems)))
 
@@ -159,8 +185,13 @@ class HostTrace:
         try:
             # A normal GQA entry may be its own direct host. Do not assume
             # this for a scope that only dispatches to deeper implementations.
-            if self.capture is not None and root in self.catalog.functions:
-                return self.invoke(root, fn, args, kwargs)
+            if self.capture is not None:
+                # A consumer may have imported the root under a local alias.
+                source = _public_function(fn)
+                if source is not None:
+                    key = f"{source.__module__}:{source.__name__}"
+                    if self.catalog.functions.get(key) is source:
+                        return self.invoke(key, fn, args, kwargs)
             return fn(*args, **kwargs)
         finally:
             self.roots.pop()

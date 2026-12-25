@@ -8,6 +8,22 @@ from pathlib import Path
 from module_trace import Markers, correlate
 
 
+DSA_FIELDS = (
+    "requested_dsa_prefill_backend", "requested_dsa_decode_backend",
+    "dsa_prefill_backend", "dsa_decode_backend", "dsa_stage", "dsa_impl", "dsa_entry",
+    "forward_mode",
+)
+
+
+def dsa_fields(case, runtime):
+    """Keep user intent separate from configuration resolution and actual dispatch."""
+    if case.get("backend") != "dsa":
+        return dict.fromkeys(DSA_FIELDS)
+    observed = runtime.get("observed", {})
+    return {key: (case.get(key.removeprefix("requested_")) if key.startswith("requested_")
+                  else observed.get(key, runtime.get(key))) for key in DSA_FIELDS}
+
+
 PROFILE_FIELDS = (
     "row_kind", "name", "calls", "self_cpu_time_us", "self_cpu_percent", "cpu_total_us",
     "cpu_percent", "cpu_avg_us", "self_device_time_us", "self_device_percent",
@@ -21,7 +37,7 @@ TRITON_FIELDS = (
     "q_len", "kv_len", "history_len", "actual_q_lens", "actual_kv_lens",
     "event_id", "host_function", "logical_kernel", "kernel", "device", "stream",
     "start_us", "duration_us", "correlation", "implementation", "scope",
-)
+) + DSA_FIELDS
 
 
 def _number(event, attr):
@@ -103,7 +119,7 @@ def _profile_suffix(case, backend, step):
     return suffix
 
 
-def _write_triton(path, targets, case, backend, step):
+def _write_triton(path, targets, case, backend, step, dispatch=None):
     # The sheet's KV axis may describe a sparse selection (e.g. SWA width).
     # Keep each request's scheduled context including the current query separately.
     query = step.get("query_lens", [])
@@ -113,6 +129,7 @@ def _write_triton(path, targets, case, backend, step):
                    batch=case.get("batch"), q_len=case.get("q_len"), kv_len=case.get("kv_len"),
                    history_len=case.get("history_len"), actual_q_lens=json.dumps(query),
                    actual_kv_lens=json.dumps(lengths))
+    context.update(dispatch or {})
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=TRITON_FIELDS, extrasaction="ignore")
         writer.writeheader()
@@ -157,7 +174,9 @@ def profile_forward(session, case, step, forward, args, directory):
         writer.writerows(profiler_rows(profiler))
         writer.writerows(targets)
     triton_csv = directory / "triton_kernels.csv"
-    _write_triton(triton_csv, targets, case, args.backend, step)
+    dispatch = dsa_fields(case, getattr(session, "metadata", {}))
+    _write_triton(triton_csv, targets, case, args.backend, step, dispatch)
     return dict(trace=str(trace), kernels=count, profile_csv=str(output), triton_csv=str(triton_csv),
+                dispatch=dispatch,
                 target_implementations=sorted({row["implementation"] for row in targets}),
                 target_status=status, target_reason=reason)

@@ -138,6 +138,131 @@ def attention(route, x):
         self.assertIs(self.backend.first, self.orig)
         self.assertEqual([p.name for p in self.root.rglob("*.pt")], ["b-000000000004.pt"])
 
+    def test_public_grouped_and_normal_share_the_same_private_reduce(self):
+        self.host.split.__name__ = "_fwd_grouped_kernel_stage1"
+        self.host.combine.__name__ = "_fwd_kernel_stage2"
+        exec("""
+def _decode_grouped_att_m_fwd(x):
+    def run_kernel():
+        return split[(1,)](x)
+    return run_kernel()
+
+def _make_launcher(kernel):
+    def run_reduce(x):
+        return kernel.run(x)
+    return run_reduce
+
+# An exported closure still depends on the enclosing invocation.
+run_reduce = _make_launcher(combine)
+
+def _reduce(x):
+    return run_reduce(x)
+
+def _decode_softmax_reducev_fwd(x):
+    return _reduce(x)
+
+def decode_attention_fwd_grouped(x):
+    _decode_grouped_att_m_fwd(x)
+    return _decode_softmax_reducev_fwd(x)
+
+def decode_attention_fwd_normal(x):
+    return _decode_softmax_reducev_fwd(x)
+
+def decode_attention_fwd(x):
+    if mode == "grouped":
+        return decode_attention_fwd_grouped(x)
+    return decode_attention_fwd_normal(x)
+""", vars(self.host))
+        self.backend.first = self.host.decode_attention_fwd
+        self.scope["host_candidates"] = [dict(module="toy_host", function=name)
+                                         for name in ("_reduce", "run_reduce")]
+        with self.cap.discover(self.case):
+            for mode in ("grouped", "normal"):
+                self.host.mode = mode
+                self.backend.attention("a", 3)
+        self.assertFalse(self.writes)
+        for i, mode in enumerate(("grouped", "normal"), 1):
+            self.host.mode = mode
+            self.step(i, "a")
+        grouped, normal = self.cap.records
+        self.assertEqual(self.writes, ["decode_attention_fwd_grouped", "decode_attention_fwd_normal"])
+        self.assertEqual(grouped["target"], "toy_host:decode_attention_fwd_grouped")
+        self.assertEqual(grouped["kernels"], ["_fwd_grouped_kernel_stage1", "_fwd_kernel_stage2"])
+        self.assertEqual(normal["target"], "toy_host:decode_attention_fwd_normal")
+        self.assertEqual(normal["kernels"], ["_fwd_kernel_stage2"])
+        for record in self.cap.records:
+            self.assertTrue(record["kernels_verified"])
+            self.assertEqual(metadata(Path(record["path"]))["host_policy"], "nearest_public")
+
+    def test_decorated_public_host_with_alias_and_explicit_private_target(self):
+        exec("""
+from functools import wraps
+def _decorate(fn):
+    @wraps(fn)
+    def wrapped(x):
+        return fn(x)
+    return wrapped
+
+def _private(x):
+    return split[1](x)
+
+@_decorate
+def public(x):
+    return _private(x)
+""", vars(self.host))
+        self.backend.first = original = self.host.public
+        self.cap.close()
+        targets = self.case["targets_to_capture"] + [
+            dict(module="toy_host", function="_private", sampling="all")]
+        self.case["targets_to_capture"] = targets
+        self.cap = Capture(targets, self.root, "decode")
+        self.cap.install()
+        self.addCleanup(self.cap.close)
+        with self.cap.discover(self.case):
+            self.backend.attention("a", 3)
+        self.step(1, "a")
+        private, public = self.cap.records
+        self.assertEqual(private["target"], "toy_host:_private")
+        self.assertNotIn("host_function", private)
+        self.assertEqual((public["host_function"], public["kernels"]), ("public", ["split"]))
+        self.assertIs(self.backend.first, original)
+        self.assertIs(self.host.public, original)
+
+    def test_private_only_scope_never_escapes_to_runner(self):
+        self.cap.close()
+        exec("""
+def _private(x):
+    return split[1](x)
+
+def runner(x):
+    return _private(x)
+""", vars(self.host))
+        self.scope.update(module="toy_host", function="_private")
+        self.cap = Capture([self.scope], self.root, "decode")
+        self.cap.install()
+        self.addCleanup(self.cap.close)
+        with self.cap.discover(self.case):
+            self.host.runner(1)
+        with self.assertRaisesRegex(RuntimeError, "No replayable host"):
+            with self.cap.measure(self.case, dict(round=0, substep=0)):
+                self.host.runner(2)
+        self.assertFalse(self.writes)
+
+    def test_alias_root_resolves_defining_function(self):
+        self.cap.close()
+        self.scope.update(function="first")
+        self.cap = Capture([self.scope], self.root, "decode")
+        self.cap.install()
+        self.addCleanup(self.cap.close)
+        with self.cap.discover(self.case):
+            self.backend.first(1)
+        with self.cap.measure(self.case, dict(round=0, substep=0)):
+            self.backend.first(2)
+        sample, = self.cap.records
+        self.assertEqual(sample["target"], "toy_host:a")
+        self.assertEqual(sample["launch_scope"], "toy_attention:first")
+        self.assertEqual(sample["kernels"], ["split", "combine", "combine"])
+
     def test_sync_error_does_not_commit_or_consume_first_hit(self):
         with self.cap.discover(self.case):
             self.backend.attention("a", 5)

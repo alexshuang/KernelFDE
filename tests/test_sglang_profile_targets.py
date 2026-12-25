@@ -122,10 +122,53 @@ def decode_attention_fwd(x):
         self.assertEqual(len(targets), 3)
         self.assertEqual({r["implementation"] for r in targets}, {"triton"})
 
+    def test_profile_skips_internal_helpers_and_counts_each_launch(self):
+        exec("""
+def _stage1(x):
+    return split[x](x)
+
+def _stage2(x):
+    return combine.run(x)
+
+def grouped(x):
+    _stage1(x)
+    _stage2(x)
+
+def normal(x):
+    _stage2(x)
+
+def decode_attention_fwd(x):
+    grouped(x)
+    normal(x)
+""", vars(self.ops))
+        with self.markers.install(self.session, self.case):
+            self.ops.decode_attention_fwd(4)
+        _, targets, state, _ = correlate(self.trace.events, self.markers)
+        self.assertEqual(state, "VERIFIED")
+        self.assertEqual([(r["host_function"], r["logical_kernel"]) for r in targets],
+                         [("grouped", "split_kernel"), ("grouped", "combine_kernel"),
+                          ("normal", "combine_kernel")])
+
+    def test_private_scope_is_unverified_not_attributed_to_outer_runner(self):
+        exec("""
+def _scope(x):
+    split[x](x)
+
+def runner(x):
+    _scope(x)
+""", vars(self.ops))
+        self.case["profile_targets"][0]["function"] = "_scope"
+        with self.markers.install(self.session, self.case):
+            self.ops.runner(1)
+        rows, targets, state, reason = correlate(self.trace.events, self.markers)
+        self.assertEqual((len(rows), targets, state), (1, [], "UNVERIFIED"))
+        self.assertIn("No public host", reason)
+
     def test_native_attention_qualified_symbol_and_matching_scope(self):
         for backend, name, kernel in (
             ("fa3", "flash_attn_with_kvcache", "void flash::flash_fwd_kernel<Traits>"),
             ("dsv4", "flash_mla_with_kvcache", "void flash_mla::decode_kernel<float>"),
+            ("dsa", "flash_mla_sparse_fwd", "void gfx93::fwd::sparse_attn_fwd_kernel<Traits>"),
         ):
             with self.subTest(backend=backend):
                 trace = Trace()

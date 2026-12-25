@@ -123,7 +123,7 @@ def requested_targets(cfg, backend, case):
     targets = []
     if cfg["capture_attention"]:
         from module_capture import attention_targets
-        targets += attention_targets(backend, case["phase"], case["family"])
+        targets += attention_targets(backend, case["phase"], case["family"], case)
     targets += [t for t in cfg["dump_targets"] if t["backend"] in (None, backend)]
     return targets
 
@@ -152,6 +152,14 @@ def build_groups(cfg, args):
             c.update(page_size=args.page_size, page_size_source="runtime")
         backend, selection, conflict = resolve_backend(c, requested)
         c.update(backend=backend, requested_backend=requested, backend_reason=selection)
+        if backend == "dsa" and not conflict:
+            c.update(getattr(args, "dsa_options", {}))
+            if c.get("dsa_prefill_backend") == "triton_sparse_mla":
+                # DAS checks this at construction, even for a decode-only workload.
+                if c.get("dsa_decode_backend") == "triton" or c["q_heads"] > 32:
+                    conflict = ("triton_sparse_mla requires CUDA SM90+ and at most 32 Q heads "
+                                f"per rank (this case has {c['q_heads']}). DSA triton requires "
+                                "ROCm/HIP. On HCU use dsa triton,triton.")
         if backend == "dsv4" and os.getenv("SGLANG_HACK_FLASHMLA_BACKEND") == "triton":
             from module_models.deepseek_v4 import TRITON_TARGET
             c["hcu_flashmla_target"] = TRITON_TARGET
@@ -235,6 +243,7 @@ def summary(cases, idx):
             "q_heads", "kv_heads", "head_dim", "v_dim", "hidden_size", "kv_len", "page_size",
             "kv_dtype", "differences", "max_queries", "max_requests", "max_context", "max_tokens",
             "native", "requested_backend", "backend", "backend_reason", "page_size_source",
+            "dsa_prefill_backend", "dsa_decode_backend",
             "history_len", "history_source", "hcu_flashmla_target", "selected_chunk_index",
             "query_lens", "prefix_lens", "selection_reason"
         ) if k in c}, "forwards": len(c.get("steps", [])),

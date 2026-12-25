@@ -185,5 +185,5 @@ def invoke(layer, inputs, positions, forward_batch):
         if result.hidden_states is None:
             raise RuntimeError("Qwen MTP needs LAST (decode) or FULL (extend) hidden capture")
         return result.hidden_states
-    hidden, _residual = layer(positions=positions, forward_batch=forward_batch, **inputs)
-    return hidden
+    output = layer(positions=positions, forward_batch=forward_batch, **inputs)
+    return output[0] if isinstance(output, tuple) else output

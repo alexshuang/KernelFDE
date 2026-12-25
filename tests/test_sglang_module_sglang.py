@@ -5,7 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "skills/sglang-bench-from-xlsx/assets"
@@ -84,6 +84,89 @@ class AdapterTests(unittest.TestCase):
         self.assertGreaterEqual(slots, 32)
         self.assertEqual(slots % 8, 0)
         self.assertEqual(adapter._server_options(case, "triton", 42, "local")["page_size"], 8)
+
+    def test_new_server_args_overlay_and_scheduler_lifecycle(self):
+        """Only explicitly supplied overrides survive construction and alignment."""
+        for explicit in ({}, {"dsa_prefill_backend": "flashmla_sparse"},
+                         {"dsa_decode_backend": "flashmla_kv"},
+                         {"dsa_prefill_backend": "triton", "dsa_decode_backend": "triton"}):
+            with self.subTest(explicit=explicit):
+                case = workload(family="glm", page_size=64, **explicit)
+                opts = adapter._server_options(case, "dsa", 7, "local")
+                opts["max_total_tokens"] = 1  # force a second construction
+                events = []
+                inputs = []
+
+                class Args:
+                    def __init__(self, **kwargs):
+                        inputs.append({k: v for k, v in kwargs.items() if k.startswith("dsa_")})
+                        self.max_total_tokens = kwargs["max_total_tokens"]
+                        self.page_size = None
+
+                    def resolve_once(self):
+                        events.append("resolve")
+                        self.view = NS(page_size=64, attention_backend="dsa",
+                            dsa_prefill_backend=explicit.get("dsa_prefill_backend", "flashmla_auto"),
+                            dsa_decode_backend=explicit.get("dsa_decode_backend", "flashmla_kv"))
+
+                def publish(args, role, ranks):
+                    self.assertEqual((role, ranks.world_rank, ranks.gpu_id), ("scheduler", 0, 0))
+                    self.assertEqual(args.max_total_tokens, adapter._token_budget(case, 64))
+                    events.append("publish")
+
+                def load(args, ports, gpu_id, tp_rank):
+                    self.assertEqual((gpu_id, tp_rank), (0, 0))
+                    events.append("load")
+                    return NS(torch_runner="runner"), None
+
+                bench = NS(ServerArgs=Args, resolving_view=lambda args: args.view,
+                           _set_envs_and_config=lambda args: events.append("env"),
+                           PortArgs=NS(init_new=lambda args: events.append("ports")),
+                           SpawnRanks=NS, spawn_world_rank=lambda args, tp_rank, pp_rank: tp_rank + pp_rank,
+                           publish=publish, _init_process_global_configs=lambda: events.append("init"),
+                           load_model=load)
+                base = NS(attention_backends_of=lambda cfg: (cfg.attention_backend,) * 2)
+                with patch.dict(sys.modules, {"sglang.srt.arg_groups.model_override_base": base}):
+                    self.assertEqual(adapter._load(bench, opts, case), "runner")
+                self.assertEqual(inputs, [explicit, explicit])
+                self.assertEqual(events, ["resolve", "resolve", "env", "ports", "publish", "init", "load"])
+
+    def test_glm_resolution_without_loading_weights(self):
+        case = workload(family="glm", page_size=64, native={"params": {}},
+                        dsa_prefill_backend="flashmla_sparse")
+        cfg = NS(dsa_prefill_backend="flashmla_sparse", dsa_decode_backend="flashmla_kv")
+        bench = Mock()
+        with patch.dict(sys.modules, {"sglang.benchmark": NS(one_batch=bench)}), patch.object(
+                adapter, "_resolve_args", return_value=(object(), cfg)) as resolve:
+            record = adapter.resolve_dsa(case, seed=9)
+        self.assertEqual(record["dsa_decode_backend"], "flashmla_kv")
+        self.assertEqual(record["dsa_options"], {"dsa_prefill_backend": "flashmla_sparse"})
+        self.assertNotIn("dsa_decode_backend", resolve.call_args.args[1])
+        bench.load_model.assert_not_called()
+        bench.publish.assert_not_called()
+
+    def test_global_token_count_and_bound_write_window(self):
+        class ForwardBatch(NS):
+            global_num_token_non_padded_cpu = None
+            kv_loc_plan = None
+
+        for enabled in (False, True):
+            bench = NS(ForwardBatch=ForwardBatch, torch=Mock(),
+                       SpeculativeAlgorithm=NS(NONE="NONE"))
+            runner = NS(device="gpu", req_to_token_pool=NS(req_to_token=None),
+                        kv_index_translator=Mock())
+            counts = NS(CaptureHiddenMode=NS(NULL="NULL"), ForwardMode=NS(EXTEND="EXTEND"),
+                        enable_num_token_non_padded=lambda: enabled)
+            with patch.dict(sys.modules, {"sglang.srt.model_executor.forward_batch_info": counts}), \
+                    patch.object(adapter, "_requests", return_value=([1], [8, 9])):
+                batch = adapter._batch(bench, runner, workload(phase="prefill"),
+                                       dict(query_lens=[2], prefix_lens=[7]))
+            self.assertEqual(batch.global_num_token_non_padded_cpu, 2)
+            self.assertEqual(hasattr(batch, "global_num_token_non_padded"), enabled)
+            self.assertFalse(hasattr(batch, "num_token_non_padded_cpu"))
+            translator = runner.kv_index_translator
+            translator.own_plan.assert_called_once_with(batch)
+            translator.own_plan.return_value.bind.assert_called_once_with(batch, translator)
 
     def test_partial_prefix_page_reused_by_allocator(self):
         class Table:

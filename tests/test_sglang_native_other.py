@@ -50,6 +50,12 @@ def fake_torch():
 
 
 class NativeOther(unittest.TestCase):
+    def test_deepseek_v2_hidden_and_indices_return(self):
+        layer = Mock(return_value=("hidden", "topk_indices"))
+        args = dict(hidden_states="input", zero_allocator="zero")
+        self.assertEqual(other.invoke(layer, args, "pos", "fb"), "hidden")
+        layer.assert_called_once_with(positions="pos", forward_batch="fb", **args)
+
     def test_hy3_dense_moe_and_nextn_enter_original_layer(self):
         for module, dense, needs_residual in [("dense_layers_decode", 1, False),
                                                ("moe_layers_decode", 0, True),

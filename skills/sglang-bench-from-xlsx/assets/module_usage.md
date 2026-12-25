@@ -1,6 +1,6 @@
 # 在单卡上运行 SGLang 原生模块
 
-将整个生成目录复制到安装了 SGLang DAS 0.5.18 的 Linux 机器。运行时使用一张可见的 HIP 或 CUDA 设备，加载 dummy 权重，无需下载完整 checkpoint。采样还需要 TritonX。脚本从目标机的项目或安装包导入原生模块，逐项核对源码、类名和 `forward`。正在使用的版本和文件摘要见 `workloads.csv`。只复制工作簿子目录也可以运行，独立验收需要保留根目录的清单和验证器。
+将整个生成目录复制到安装了接口兼容的 SGLang DAS 的 Linux 机器。运行时使用一张可见的 HIP 或 CUDA 设备，加载 dummy 权重，无需下载完整 checkpoint。采样还需要 TritonX。脚本从目标机的项目或安装包导入原生模块，逐项核对源码、类名和 `forward`。生成时的来源见 `workloads.csv`，实际加载的文件、版本和摘要见 `result.json` 的 `runtime.native`。只复制工作簿子目录也可以运行，独立验收需要保留根目录的清单和验证器。
 
 ```sh
 cd shape_07_q35_fp8_4k_s150
@@ -14,11 +14,11 @@ sh decode_shape.sh fa3
 sh prefill_shape.sh
 ```
 
-CUDA 设备可改用 `CUDA_VISIBLE_DEVICES`。用 `PYTHON` 选择目标环境。工作簿整目录中的 JSON、Python 文件和 `module_models/` 需一并保留。未设置时使用 `SGLANG_ROCM_USE_AITER_MOE=0`，可以显式覆盖。传入 `--no-dump` 或 `DUMP_INPUTS=0` 可只测性能。
+CUDA 设备可改用 `CUDA_VISIBLE_DEVICES`。用 `PYTHON` 选择安装了 SGLang 的解释器。该版本的 HCU 环境需要 Python 3.10 或以上。工作簿整目录中的 JSON、Python 文件和 `module_models/` 需一并保留。未设置时使用 `SGLANG_ROCM_USE_AITER_MOE=0`，可以显式覆盖。传入 `--no-dump` 或 `DUMP_INPUTS=0` 可只测性能。
 
 ## 选择 Attention 后端
 
-直接执行 `sh decode_shape.sh` 时按模块自动选择。以下命令在对应工作簿目录运行。位置参数与 `--attention-backend` 等效。
+直接执行 `sh decode_shape.sh` 时按模块自动选择。以下命令在对应工作簿目录运行。位置参数与 `--attention-backend` 等效。 用 `bash decode_shape.sh -h` 或 `sh prefill_shape.sh --help` 查看当前表的可选值和示例。GLM 帮助优先读取目标机的 DSA 选项声明。没有安装 SGLang 时使用脚本包内的记录。查看帮助不会加载 Torch、SGLang 或 TritonX。
 
 | 原生模块 | 自动选择 | 目标机预检示例 |
 | --- | --- | --- |
@@ -28,7 +28,50 @@ CUDA 设备可改用 `CUDA_VISIBLE_DEVICES`。用 `PYTHON` 选择目标环境。
 
 例如在 `shape_05_glm_128k_s2000` 运行 `sh decode_shape.sh --row 30 --profile` 会选择 DSA。在 `shape_02_flash_128k_s150` 运行 `sh decode_shape.sh --row 282 --profile` 会选择 dsv4 并加载原生 DSpark 第 1 号阶段。显式传入 `triton` 会使这两个模块报告不兼容并跳过。其他兼容模块继续运行。用 `--dry-run` 查看每个用例的 `requested_backend`、`backend`、`backend_reason` 和候选入口。实际命中以采样记录为准。
 
-专用后端按 DAS `a031c979a4` 绑定源码，须有匹配的设备内核及依赖。GLM 使用 64-token FP8 页和独立的 Index-K，HCU 需安装 lightop 和 FlashMLA，CUDA 需有 DeepGEMM 和 sgl_kernel FlashMLA。DSA 适配器选择 `flashmla_auto` 与 `flashmla_kv`。V4 使用 256-token 物理页及 128-token 滑窗，默认关闭 dummy 权重不适用的 `SGLANG_OPT_FP8_WO_A_GEMM`。当前支持分页 SWA，暂不支持 `unified_kv_triton` 和在线 C128 缓存。两者都从完整模拟历史开始，原生层自行选择可见 KV。
+GLM 使用 64-token FP8 页和独立的 Index-K，需安装所选后端及平台依赖，例如 HCU 的 lightop。V4 使用 256-token 物理页及 128-token 滑窗，默认关闭 dummy 权重不适用的 `SGLANG_OPT_FP8_WO_A_GEMM`。当前支持分页 SWA，暂不支持 `unified_kv_triton` 和在线 C128 缓存。两者都从完整模拟历史开始，原生层自行选择可见 KV。
+
+### 在 GLM 上选择 DSA 子后端
+
+在 `shape_06_glm_64k_s2000` 目录运行。`dsa` 后的第二个位置参数按 Prefill、Decode 排列，即使只测一个阶段也保持这个顺序。先查看 `bash decode_shape.sh -h` 列出的两个选项集合。仅在两者均支持 `triton` 时才可使用下文的双 Triton 示例。
+
+部分 DAS `0.5.18` 构建没有 Triton Decode 分支。这时使用 `bash decode_shape.sh` 或 `bash decode_shape.sh dsa` 测原生默认配置。显式选择不存在的子后端会报错。更换为支持双 Triton 的兼容 SGLang 后可以继续使用同一份脚本。
+
+```sh
+bash decode_shape.sh -h
+bash decode_shape.sh --dry-run
+bash decode_shape.sh dsa --dry-run
+```
+
+以下示例适用于支持双 Triton 的 DAS `f0de515110`。
+
+```sh
+bash decode_shape.sh dsa triton,triton --dry-run
+bash decode_shape.sh --dsa-prefill-backend triton --dsa-decode-backend triton --dry-run
+
+# 在 HCU 上预检并对照同一行
+bash prefill_shape.sh dsa triton,triton --row 48 --check
+bash prefill_shape.sh --row 48 --tag native
+bash prefill_shape.sh dsa triton,triton --row 48 --tag triton
+bash prefill_shape_cp8.sh dsa triton,triton --no-dump
+bash decode_shape.sh dsa triton,triton --phase target_verify
+bash decode_shape.sh dsa triton,triton --phase draft_decode --rounds 8
+bash decode_shape.sh dsa triton,triton --phase draft_extend
+```
+
+**省略子参数时，wrapper 不向 `ServerArgs` 添加对应的键。** `dsa_options` 只记录显式传值，默认是 `{}`。只传一个长选项时另一项由 SGLang 解析。位置简写必须有两个非空值。简写和长选项冲突会在模型加载前报错。普通模型和 V4 不接受 DSA 子参数。
+
+在 DAS `f0de515110` 上，这批 GLM 的 HCU 和 FP8 E4M3 KV 组合两项都留空时，原生预期为 `flashmla_auto,flashmla_kv`。只指定一项时原生默认规则可能变化。不同实现对 KV 格式的要求可能不同，例如 HCU 的 Triton 读取原始 576 字节 FP8 行，FlashMLA KV 读取含缩放信息的 656 字节行。若组合不兼容，脚本报告 `UNSUPPORTED`。离线计划展示候选函数，真实采样点按设备解析结果和实际调用确定。
+
+该版本中，`triton_sparse_mla` 仅支持 CUDA SM90+，每 rank 最多 32 个 Q 头。`triton` 仅支持 ROCm/HIP。`dsa triton_sparse_mla,triton` 的写法可以解析，但这两个实现的设备要求互斥，且示例有 64 个 Q 头。HCU 用 `dsa triton,triton`。`SGLANG_HACK_FLASHMLA_BACKEND` 只用于下面的 V4 适配。
+
+| `shape_06` 的工作表和行号 | 模式 | 读取的 DSA 选项 | HIP Triton 的预期入口 |
+| --- | --- | --- | --- |
+| 普通 Prefill 48、101、152、187 和 CP8 35、74、128、165 | EXTEND | Prefill | `triton_sparse_mla_fwd` |
+| Decode 30、64 | TARGET_VERIFY | Decode | `triton_sparse_mla_fwd` |
+| Decode 117 | DECODE | Decode | `triton_sparse_mla_decode_splitk` |
+| Decode 117 推导用例 | DRAFT_EXTEND_V2 | Decode | `triton_sparse_mla_fwd` |
+
+在 `result.json` 查看 `dsa_options`，在 CSV 中查看 `requested_dsa_prefill_backend`、`requested_dsa_decode_backend`。用 `dsa_prefill_backend`、`dsa_decode_backend` 核对 SGLang 解析结果。在 `forwards.jsonl` 查看 `observed.forward_mode`、`dsa_stage`、`dsa_impl` 和 `dsa_entry`。`observed.dsa_calls` 是该步结束计时时累计的调用数，包含预热。`dsa_calls_by_pass` 分别列出预热、计时、profile 和采集的次数。追加旧 CSV 时新增字段在历史行留空。
 
 ### 在 HCU 上切换 V4 的 FlashMLA 内核
 
@@ -42,7 +85,7 @@ SGLANG_HACK_FLASHMLA_BACKEND=triton sh decode_shape.sh --row 282
 SGLANG_HACK_FLASHMLA_BACKEND=triton sh prefill_shape.sh --row 98
 ```
 
-只有 SGLang 识别为 HCU 且显式设置该变量时，wrapper 才会在当前 runner 实例上切换最后一步调用。默认沿用原生 FlashMLA。Triton 路径要求 FP8 E4M3 KV、DAS 的 `nsa_triton_decode` 和 `flash_mla.get_mla_metadata`。保留原始分页、稀疏索引及 C4/C128 压缩缓存。请保持 `SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA=0`。若分离式 prefill 绕过此入口，脚本报告 `UNSUPPORTED`，可用 `SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA=0` 运行。
+只有 SGLang 识别为 HCU 且显式设置该变量时，wrapper 才会在当前 runner 实例上切换最后一步调用。默认沿用原生 FlashMLA。Triton 路径要求 FP8 E4M3 KV、DAS 的 `nsa_triton_decode` 和 `flash_mla.get_mla_metadata`。保留原始分页、稀疏索引及 C4/C128 压缩缓存。仅在 HCU 显式选用 Triton 时，wrapper 为未设置的 `SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA` 取值 `0`，已有冲突值会报告原因。普通调用遵循原生默认值。若分离式 prefill 绕过此入口，脚本报告 `UNSUPPORTED`，可用 `SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA=0` 运行。
 
 `--dry-run` 中的 `hcu_flashmla_target` 表示预期的 HCU 执行入口。`forwards.jsonl` 的 `observed.flashmla_target` 记录实际执行入口 `triton_fp8_attention_fwd`。使用 `--no-dump` 时仍运行相同入口，profile 可独立标记启动点，无需安装 TritonX。实际采样函数以 `captures.jsonl` 为准。
 
@@ -99,7 +142,9 @@ sh decode_shape.sh --row 42 --attention-backend triton --no-dump --tag after
 
 ## 自动采集 Triton 启动函数
 
-生成时使用 `--capture-attention` 后，wrapper 只在目标 Attention 调用链内追踪直接启动 Triton kernel 的 Python 函数。预热照常执行真实 kernel，保留编译和调优缓存，同时识别启动点。正式计时关闭启动追踪，独立 profile 临时标记调用范围。以上第 79 行显式指定 `--rounds 8 --repeat 3` 的示例在查询形状和分支不变时，执行 1 次预热、24 次计时、1 次 profile 和 8 次独立采集前向。仅采集阶段会写 PT。
+生成时使用 `--capture-attention` 后，wrapper 在目标 Attention 调用链内按实际调用栈找到离 kernel 最近、可导入并可回放的公开 Python 函数。预热照常执行真实 kernel，保留编译和调优缓存，同时识别启动点。正式计时关闭启动追踪，独立 profile 临时标记调用范围。以上第 79 行显式指定 `--rounds 8 --repeat 3` 的示例在查询形状和分支不变时，执行 1 次预热、24 次计时、1 次 profile 和 8 次独立采集前向。仅采集阶段会写 PT。
+
+函数原名以 `_` 开头时继续向上查找。跳过局部闭包、JIT 和调优器，保留 kernel 原名。采样、profile 和回放用同一条规则。例如 grouped 分支只保存 `decode_attention_fwd_grouped-<hash>.pt`。回放一次应按顺序启动 `_fwd_grouped_kernel_stage1` 和 `_fwd_kernel_stage2`，两者仍分别计时。normal 分支共享的归约函数归 `decode_attention_fwd_normal`。
 
 在 V4 Triton 分支中，DAS 依据当前输入选择启动函数。
 
@@ -109,7 +154,7 @@ sh decode_shape.sh --row 42 --attention-backend triton --no-dump --tag after
 | 普通双 KV 池 | `fused_gather_attn_decode_dsv4_dual_scope` |
 | 低开销双池直接启动 split-K 和 combine | `fused_gather_attn_decode_dsv4_dual_scope_low_overhead` |
 
-若低开销函数转调普通双池函数，只采集直接启动 kernel 的内层函数。若同一函数连续启动多个 kernel，保存一组 host 入参，回放时由前面的 kernel 重新生成中间张量。默认 FlashMLA 等非 Triton 路径沿用原采样入口。生成时显式配置的 `--dump-target` 仍按指定函数和策略采集。
+若低开销函数转调普通双池函数，只采集离 kernel 最近的公开函数。若同一函数连续启动多个 kernel，保存一组 host 入参，回放时由前面的 kernel 重新生成中间张量。默认 FlashMLA 等非 Triton 路径沿用原采样入口。生成时显式配置的 `--dump-target` 仍按指定函数和策略采集。
 
 **每个用例在正式 decode 第 1、2、4、8 等轮次采样。** 每个启动函数首次出现也采一次，重叠时只采一次。例如函数 B 在第 3 轮首次出现，补采 B 后第 4 轮仍按原步号采样。prefill 按不同输入签名采集。若使用 `--warmup 0` 或切换分支时错过新函数的入口，wrapper 恢复本步输入和 KV 状态后补采缺失项，保留原有计时次数和轮次。
 
@@ -170,7 +215,7 @@ HCU 上需分别验证 FastJIT、Hcutuner 的冷缓存和热缓存路径。已�
 - `profiles/<run_id>/triton_summary.csv` 只汇总该次运行的 `triton_kernels.csv`。按用例、Excel 行、形状、host 函数、逻辑 kernel、设备符号及设备分开统计 `calls`、`total_us`、`mean_us`。`actual_q_lens` 和 `actual_kv_lens` 为各请求的调度长度，后者包含当前查询，可能与表中的稀疏 KV 宽度不同。没有可信目标 Triton 事件时，明细和汇总仅保留表头。未开启 profile 时不生成这些文件。
 - `TRITON_DUMP_DIR` 默认为 `tritonx_dump/`。`captures.jsonl` 记录实际函数、哈希和样本路径。迁移样本时保留每个阶段子目录下的 `inputs/*.pt` 与对应的 `layout/*.json`。布局文件用于重建 stride、存储偏移、共享存储与 KV 页填充。浮点值按合成规则重建。只复制 PT 可能丢失布局信息。
 - 在生成目录根部运行 `python3 verify_module.py` 做离线检查。指定 `--run 工作簿目录/results/某次运行目录` 验收该次结果及 trace。仅对自己生成且可信的样本追加 `--replay` 在单独进程中实际回放。可用 `--baseline` 比对同一字段格式的真实多卡记录。单独回放用 `python3 module_replay.py 路径/inputs/样本.pt`，`--check-only` 只重建参数。回放按路径加载函数，勿使用不可信的采样包。
-- 当前版本核对 DAS 提交 `a031c979a4`、`60dc9dc32c` 和 TritonX `1fb7d52`。运行时若修改了后端、入口不匹配、设备无法提供 kernel trace，按实际情况报告。显存不足保留原始形状并标记 `SKIPPED_OOM`。
+- DAS 源码绑定见 `workloads.csv` 及工作表 JSON。TritonX 核对版本为 `1fb7d52`。运行时若修改了后端、入口不匹配、设备无法提供 kernel trace，按实际情况报告。显存不足保留原始形状并标记 `SKIPPED_OOM`。
 
 ## 解释结果
 
@@ -178,4 +223,6 @@ HCU 上需分别验证 FastJIT、Hcutuner 的冷缓存和热缓存路径。已�
 
 原生 DeepSeek V4 与 DSpark 依赖 `dsv4`，GLM-5 稀疏 MLA 依赖 DSA。若原生层与所选后端不兼容、导入源码不匹配或无法定位原生类，相应模块报告 `UNSUPPORTED`，保留原因并继续其他用例。整张表都不支持时也保留报告，`EXECUTED=0`，无该表的样本和 trace。显存不足标为 `SKIPPED_OOM`。正常跳过不使进程失败。检查 `result.json` 中的 `counts` 与逐项状态，不能用退出码推断完成采样。
 
-运行时 `SGLANG_ROOT` 需指向目标机上对应的 SGLang 源码目录，或省略该变量使用已安装的匹配包。仅版本号相同仍可能存在源码差异。遇到源码不匹配时，使用目标机对应的 SGLang 源码和提交重新生成，保持原生代码校验。单卡用例的耗时只代表该设备上的局部前向。
+设置 `SGLANG_ROOT` 可指定源码目录，省略该变量则使用当前 Python 环境中的 SGLang。生成和运行时可以使用不同提交。版本号、源码摘要和行号仅用于追溯。单卡结果代表该设备上的局部前向。
+
+在工作簿子目录中运行 `"${PYTHON:-python3}" module_source.py decode_shape.json`，可在加载 SGLang 和初始化设备前检查接口。换表时替换 JSON 文件名。`exact` 表示文件摘要一致，`compatible` 表示源码有变化并通过静态检查。脚本根据实际类和 `forward` 选择直接传 `residual` 或使用 `layer_stack` 的路径。GLM 还会核对所需注册项和基类。静态检查不验证设备依赖、实际分派及内核执行。`verify_module.py --run` 会按实际加载的代码核对采样来源。
