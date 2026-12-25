@@ -1,12 +1,13 @@
 """Host-launch replay and independent evidence checks, no GPU needed."""
 
 from contextlib import contextmanager
+import csv
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace as NS
+from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
@@ -35,6 +36,85 @@ def save_layout(pt, record, **layout):
 
 
 class LaunchEvidenceTests(unittest.TestCase):
+    def compatible_run(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run = Path(tmp.name)
+        script = run / "decode.sh"
+        source = dict(class_name="V4", module="v4", sha256="generated", forward_line=1)
+        case = dict(id="c", native=dict(source=source, class_name="V4"), default_backend="dsv4",
+                    module="main", row=30, phase="target_verify", derived=False, group=0,
+                    public_group=0, default_backend_reason="native", differences=[])
+        actual = dict(source, sha256="source", expected_sha256="generated", forward_line=9,
+                      match="compatible")
+        result = dict(id="c", backend="dsv4", status="EXECUTED", capture="VERIFIED",
+                      native=actual.copy(), profile="OFF", measured_forwards=1, sample_count=1,
+                      runtime=dict(native=actual, backend="dsv4", layer_count=1))
+        plan = dict(workbook="w", sheet="decode", requested_backend=None, cases=[result],
+                    groups=[dict(cases=[dict(id="c", backend="dsv4")])])
+        cfg = dict(cases=[case], sheet="decode")
+        script.with_suffix(".json").write_text(json.dumps(cfg), encoding="utf-8")
+        (run / "result.json").write_text(json.dumps(plan), encoding="utf-8")
+        fw = dict(id="c", measure=True, backend="dsv4")
+        (run / "forwards.jsonl").write_text(json.dumps(fw), encoding="utf-8")
+        pt = run / "inputs" / (LOW + "-signature.pt")
+        pt.parent.mkdir()
+        pt.write_bytes(b"test")
+        sample = save_layout(pt, evidence(LOW, ["split"]), tensors={}, arguments_sha256="args")
+        (run / "captures.jsonl").write_text(json.dumps(sample), encoding="utf-8")
+        return run, script, plan, sample
+
+    def test_compatible_runtime_tracks_actual_source_in_samples_and_validation(self):
+        run, script, _, sample = self.compatible_run()
+        (run / "manifest.csv").write_text("workbook,sheet,script\nw,decode,decode.sh\n", encoding="utf-8")
+        cfg = verify_module.read(script.with_suffix(".json"))
+        with patch.object(sys, "argv", ["verify", str(run), "--run", str(run)]), \
+                patch.object(sys, "path", list(sys.path)), \
+                patch.object(verify_module, "check_host", return_value=(cfg, script)), \
+                patch.object(verify_module, "verify_reports"):
+            self.assertEqual(verify_module.main(), 0)
+        with (run / "validation.csv").open(encoding="utf-8-sig", newline="") as f:
+            row, = csv.DictReader(f)
+        self.assertEqual((row["source_sha256"], row["expected_sha256"], row["source_match"]),
+                         ("source", "generated", "compatible"))
+        sample["native_sha256"] = "generated"
+        (run / "captures.jsonl").write_text(json.dumps(sample), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "wrong sample source"):
+            verify_module.verify_run(run, script, NS(replay=False), None)
+
+    def test_compatible_runtime_requires_matching_origin_and_independent_load(self):
+        run, script, plan, _ = self.compatible_run()
+        result = plan["cases"][0]
+        original = result["runtime"]["native"]
+        with patch.object(verify_module.subprocess, "run") as replay_call:
+            for changes in (dict(expected_sha256=None), dict(expected_sha256="other"), dict(match="exact"),
+                            dict(module="different"), dict(class_name="Another"), dict(forward_line=None),
+                            dict(sha256=""), dict(sha256="generated", match="exact")):
+                with self.subTest(changes=changes):
+                    result["native"] = result["runtime"]["native"] = dict(original, **changes)
+                    (run / "result.json").write_text(json.dumps(plan), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "native source mismatch"):
+                        verify_module.verify_run(run, script, NS(replay=True), None)
+            result["runtime"]["native"] = original
+            for load in ({"native": dict(original, sha256="different")}, {}):
+                result.pop("native", None)
+                result.update(load)
+                (run / "result.json").write_text(json.dumps(plan), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "native source mismatch"):
+                    verify_module.verify_run(run, script, NS(replay=True), None)
+            replay_call.assert_not_called()
+
+    def test_inherited_forward_can_move_without_changing_alias_file(self):
+        source = dict(class_name="V4", module="v4", sha256="alias", forward_line=1,
+                      variants={"platform": dict(sha256="generated")})
+        actual = dict(source, expected_sha256="alias", match="compatible", forward_line=2,
+                      variants={"platform": dict(sha256="installed")})
+        row = dict(id="c", native=actual.copy(), runtime=dict(native=actual))
+        self.assertEqual(verify_module._verify_native(source, row), actual)
+        row["native"]["variants"] = source["variants"]
+        with self.assertRaisesRegex(ValueError, "native source mismatch"):
+            verify_module._verify_native(source, row)
+
     def test_cached_file_preserves_first_owner_and_separate_replay_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
@@ -85,6 +165,55 @@ class LaunchEvidenceTests(unittest.TestCase):
                     dict(kernels_verified=False), dict(target="host")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 replay.validate_launch_record(dict(record, **bad))
+
+    def test_public_replay_follows_private_stages_excluding_nested_public_launchers(self):
+        module = ModuleType("launch_fixture")
+        probe = NS(limitations=[], untracked_launches=0)
+
+        @contextmanager
+        def observe(callback):
+            module.observed = callback
+            yield probe
+
+        exec("""
+import sys
+def _stage1():
+    observed(sys._getframe(), "_stage1_kernel")
+
+def _stage2():
+    def launch():
+        observed(sys._getframe(), "_stage2_kernel")
+    launch()
+
+def inner():
+    observed(sys._getframe(), "other")
+
+def grouped():
+    _stage1()
+    inner()
+    _stage2()
+    _stage2()
+""", vars(module))
+        expected = ["_stage1_kernel", "_stage2_kernel", "_stage2_kernel"]
+        record = dict(evidence("grouped", expected), host_policy="nearest_public")
+        result = {}
+        with patch.dict(sys.modules, module_launch=NS(LaunchProbe=observe), launch_fixture=module):
+            with replay._observe_replay(module.grouped, record, result):
+                module.grouped()
+            self.assertEqual(result["replay_kernels"], expected)
+            self.assertTrue(result["replay_kernels_verified"])
+            with self.assertRaisesRegex(ValueError, "sequence"):
+                with replay._observe_replay(module.grouped, record, {}):
+                    module.grouped()
+                    module.grouped()
+            # Private launchers recorded before public-host selection keep
+            # the original direct-launch rules and remain replayable.
+            old = evidence("_stage1", ["_stage1_kernel"])
+            with replay._observe_replay(module._stage1, old, result):
+                module._stage1()
+            self.assertTrue(result["replay_kernels_verified"])
+            with self.assertRaisesRegex(ValueError, "public host"):
+                replay.validate_launch_record(dict(old, host_policy="nearest_public"))
 
     def test_verify_preserves_incomplete_capture_even_after_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,6 +295,42 @@ class LaunchEvidenceTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "CPU PyTorch is optional")
 class LauncherInputs(unittest.TestCase):
+    def test_dsa_views_and_splitk_workspace_round_trip(self):
+        import torch
+        q = torch.zeros((2, 8, 576), dtype=torch.bfloat16)
+        lse = torch.empty(32, dtype=torch.float32)
+        acc = torch.empty(32 * 512, dtype=torch.bfloat16)
+        ids = torch.tensor([[[0, 1]], [[2, -1]]], dtype=torch.int32)
+        args = dict(q_nope=q[:, :, :512], q_rope=q[:, :, 512:],
+                    kv=torch.zeros((3, 1, 576), dtype=torch.float8_e4m3fn),
+                    indices=ids, sm_scale=0.125, d_v=512, workspace=[(lse, acc)])
+        host = "triton_sparse_mla_decode_splitk"
+        replay.validate_indices(args, host_function=host)
+        replay.validate_indices(dict(args, workspace=[]), host_function=host)
+        saved = dict(args, q_nope={"seed": 1}, q_rope={"seed": 2}, kv={"seed": 3},
+                     workspace=[({"seed": 4}, {"seed": 5})])
+        restored = replay.rebuild(saved, replay.describe(args), "cpu")
+        self.assertIsInstance(restored["workspace"], list)
+        self.assertIsInstance(restored["workspace"][0], tuple)
+        self.assertEqual(restored["q_nope"].untyped_storage().data_ptr(),
+                         restored["q_rope"].untyped_storage().data_ptr())
+        self.assertEqual(restored["q_rope"].storage_offset(), 512)
+        self.assertEqual(restored["q_nope"].stride(), q.stride())
+        self.assertEqual(restored["indices"].tolist(), ids.tolist())
+        replay.validate_indices(restored, host_function=host)
+        for bad in (dict(kv=torch.empty((3, 1, 656), dtype=torch.float8_e4m3fn)),
+                    dict(q_rope=q[:1]), dict(q_rope=args["q_rope"].float()),
+                    dict(workspace=[(acc, lse)]), dict(indices=ids + 1)):
+            with self.assertRaises(ValueError):
+                replay.validate_indices(dict(args, **bad), host_function=host)
+        prefill = "triton_sparse_mla_fwd"
+        args.pop("workspace")
+        args.update(topk_length=torch.tensor([2, 1]), max_topk_length=2)
+        replay.validate_indices(args, host_function=prefill)
+        for bad in (dict(max_topk_length=3), dict(topk_length=torch.tensor([2, 3]))):
+            with self.assertRaises(ValueError):
+                replay.validate_indices(dict(args, **bad), host_function=prefill)
+
     def inputs(self):
         import torch
 

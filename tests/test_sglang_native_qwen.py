@@ -1,5 +1,7 @@
 """HOST-only contract tests for the Qwen native wrapper boundaries."""
 
+from contextlib import nullcontext
+import importlib.util
 import sys
 import unittest
 from pathlib import Path
@@ -43,6 +45,54 @@ def draft_case(phase):
 
 
 class NativeQwen(unittest.TestCase):
+    def test_bound_stack_handoff_recreated_on_each_invocation(self):
+        class Decoder:
+            def forward(self, *, positions, hidden_states, forward_batch):
+                self.stream = forward_batch.residual_stream
+                return hidden_states
+
+            __call__ = forward
+
+            def modules(self):
+                return [self]
+
+        spec = importlib.util.spec_from_file_location("fixture_entry", ASSETS / "module_models/entry.py")
+        entry = importlib.util.module_from_spec(spec)
+        stack = Mock(return_value=nullcontext())
+        batch_api = Mock()
+        batch_api.fold.side_effect = lambda hidden, batch: hidden
+        batch_api.clear.side_effect = lambda batch: setattr(batch, "residual_stream", None)
+        handoff = Mock(side_effect=lambda hidden, skip, update: (hidden, object()))
+        modules = {
+            "torch": SimpleNamespace(nn=SimpleNamespace(Module=object)),
+            "sglang.srt.layers.radix_attention": SimpleNamespace(RadixAttention=str),
+            "sglang.srt.layers.layer_boundary": SimpleNamespace(layer_stack=stack),
+            "sglang.srt.layers.layer_boundary.residual": SimpleNamespace(batch=batch_api),
+            "sglang.srt.layers.layer_boundary.residual.add_norm": SimpleNamespace(PLAIN_ADD="add"),
+            "sglang.srt.layers.layer_boundary.residual.stream":
+                SimpleNamespace(ResidualStream=SimpleNamespace(from_handoff=handoff)),
+        }
+        source = dict(layer_stack=True, class_name="Qwen3_5AttentionDecoderLayer")
+        with patch.dict(sys.modules, modules), patch.object(sys, "path", [str(ASSETS)] + sys.path):
+            spec.loader.exec_module(entry)
+            entry.load_native = lambda _: (Decoder, source)
+            entry.adapter_for = lambda _: SimpleNamespace(build=lambda cls, *args: cls(), invoke=qwen.invoke)
+            model = entry.EntryClass(SimpleNamespace(workload=dict(family="qwen", native={})))
+            stack.assert_called_once_with(final_read=None)
+            model.inputs = dict(hidden_states="complete tensor", residual="previous")
+            batch = SimpleNamespace()
+            self.assertEqual(model._invoke("pos", batch), "complete tensor")
+            previous = model.layer.stream
+            self.assertEqual(model._invoke("pos", batch), "complete tensor")
+            self.assertIsNot(model.layer.stream, previous)
+            self.assertIsNone(batch.residual_stream)
+            handoff.assert_called_with("complete tensor", "previous", "add")
+            self.assertEqual(batch_api.clear.call_count, 2)
+            model.adapter.invoke = Mock(side_effect=ValueError("failed forward"))
+            with self.assertRaisesRegex(ValueError, "failed forward"):
+                model._invoke("pos", batch)
+            self.assertIsNone(batch.residual_stream)
+
     def test_native_text_layer_receives_its_inputs_by_name(self):
         case = text_case()
         case["native"] = qwen.resolve(case)

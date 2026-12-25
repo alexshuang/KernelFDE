@@ -193,14 +193,14 @@ def _assign_phase(sheet, case, op, derived):
             raise WorkbookError("no draft decode forward for fewer than two fixed EAGLE steps")
         case["substeps"] = n - 1
     elif phase == "draft_extend" and derived:
-        # DAS 0.5.18: EagleDraftWorker reuses its model after verification.
+        # EagleDraftWorker reuses its model after verification.
         # The full draft window is extended; acceptance only selects rows.
         case["q_len"] = sheet["verify_tokens"]
         case["logical_shapes"] = [list(x) for x in op["input_shapes"]]
         case["logical_shapes"][0][2] = case["q_len"]
         if len(case["logical_shapes"]) == 4:
             case["logical_shapes"][1][2] = case["q_len"]
-        case["inferred_from"] = "DAS 0.5.18 eagle_worker_v2._draft_extend_for_decode / eagle_worker_common.prepare_for_draft_extend"
+        case["inferred_from"] = "DAS eagle_worker_v2._draft_extend_for_decode / eagle_worker_common.prepare_for_draft_extend"
         changes.append("Draft extend inferred from the fixed EAGLE V2 window. "
                        "The original draft row records decode only.")
         if not n:

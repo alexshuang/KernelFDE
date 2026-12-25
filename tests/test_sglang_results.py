@@ -88,6 +88,35 @@ class ReportTests(unittest.TestCase):
         self.root = self.base / "results"
         self.book = self.root / "shape_01"
 
+    def test_dsa_dispatch_and_previous_csv_header(self):
+        from module_profile import DSA_FIELDS
+        from module_results import BENCHMARK
+
+        self.root.mkdir()
+        old = self.root / "benchmark_summary.csv"
+        with old.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=BENCHMARK[:-len(DSA_FIELDS)])
+            writer.writeheader()
+            writer.writerow(dict(run_id="previous", row=33, tag="pre-DSA"))
+        p, c, folder = plan("run"), case(), self.base / "run"
+        c.update(backend="dsa", dsa_decode_backend="triton")
+        r = result(c, 0, trace(folder, 0, (1, "splitk", 3)))
+        r["runtime"].update(dsa_prefill_backend="triton", dsa_decode_backend="triton",
+                            observed=dict(dsa_stage="decode", dsa_impl="triton", dsa_entry="splitk",
+                                          forward_mode="DECODE"))
+        write_group(folder, p, 0, [c], [r])
+        publish(folder, p, [r], self.root)
+        previous, new = rows(old)
+        self.assertEqual(previous["tag"], "pre-DSA")
+        self.assertEqual(previous["dsa_impl"], "")
+        for item in (new, rows(folder / "kernel_summary.csv")[0],
+                     rows(folder / "group_000/profile.csv")[0]):
+            self.assertEqual(item["requested_dsa_prefill_backend"], "")
+            self.assertEqual(item["requested_dsa_decode_backend"], "triton")
+            self.assertEqual(item["dsa_prefill_backend"], "triton")
+            self.assertEqual(item["dsa_entry"], "splitk")
+            self.assertEqual(item["forward_mode"], "DECODE")
+
     def test_triton_aggregates_unique_events_across_steps_and_streams(self):
         run = self.base / "profiles/run"
         first = triton_trace(run, 0, {}, {"event_id": 0}, {"stream": 1, "duration_us": 9},

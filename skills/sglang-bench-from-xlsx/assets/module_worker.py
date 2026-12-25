@@ -76,7 +76,13 @@ def _observe(case, step, out, session):
             lengths.add(n + sum(step["prefix_lens"]))
         if not any(x["shape"] in ([size, h, d], [size, h * d]) for size in lengths):
             raise RuntimeError(f"unexpected native attention input {x} for {[n, h, d]}")
-    if actual[0]["dtype"].split(".")[-1] != case["dtype"]:
+    # Native ROCm DSA can fuse RoPE with a cache write and hand RadixAttention
+    # an already quantized Q. The module activation itself is still BF16.
+    q_dtype = actual[0]["dtype"].split(".")[-1]
+    fused_fp8 = (case.get("backend") == "dsa" and observed.get("kv_input") == "cache"
+                 and observed.get("dsa_impl") in ("triton", "tilelang")
+                 and q_dtype in ("float8_e4m3fn", "float8_e4m3fnuz"))
+    if q_dtype != case["dtype"] and not fused_fp8:
         raise RuntimeError(f"Q dtype {actual[0]['dtype']} != {case['dtype']}")
     return observed
 
@@ -84,6 +90,22 @@ def _observe(case, step, out, session):
 def _check_capture(case, step, samples):
     """Check observed physical inputs after native dispatch and transforms."""
     for sample in samples:
+        if case.get("backend") == "dsa" and sample.get("host_function") in (
+            "triton_sparse_mla_fwd", "triton_sparse_mla_decode_splitk"
+        ):
+            n, heads = sum(step["query_lens"]), case["q_heads"]
+            tensors = sample["tensors"]
+            shapes = {"q_nope": [n, heads, case["v_dim"]],
+                      "q_rope": [n, heads, case["head_dim"] - case["v_dim"]],
+                      "indices": [n, 1, case["kv_len"]]}
+            for key, expected in shapes.items():
+                if tensors[key]["shape"] != expected:
+                    raise RuntimeError(f"DSA {key} differs from planned {expected}: {tensors[key]}")
+            kv = tensors["kv"]
+            if (kv["shape"][1:] != [1, case["head_dim"]]
+                    or not kv["dtype"].startswith(case["kv_dtype"].replace("fp8_", "float8_"))):
+                raise RuntimeError(f"unexpected DSA KV layout {kv}")
+            continue
         if sample.get("host_function", "").startswith("fused_gather_attn_decode_dsv4"):
             q = sample["tensors"]["q"]
             shape = q["shape"]
@@ -159,6 +181,9 @@ def _run_case(session, capture, case, args, folder, result):
         restore = getattr(forward, "restore", lambda: None)
         sync()
         record["prepare_ms"] = (time.perf_counter() - start) * 1000
+        is_dsa = case.get("backend") == "dsa"
+        if is_dsa:
+            observed = session.metadata["observed"]
         signature = (tuple(step["query_lens"]), step["substep"])
         if signature not in warmed:
             start = time.perf_counter()
@@ -169,6 +194,8 @@ def _run_case(session, capture, case, args, folder, result):
                 sync()
             record["warmup_ms"] = (time.perf_counter() - start) * 1000
             warmed.add(signature)
+        if is_dsa:
+            warmup_calls = observed.get("dsa_calls", 0)
         if step["measure"]:
             latencies = []
             for _ in range(args.repeat):
@@ -179,10 +206,19 @@ def _run_case(session, capture, case, args, folder, result):
                 sync()
                 latencies.append((time.perf_counter() - start) * 1000)
             record["observed"] = _observe(case, step, out, session)
+            if is_dsa:
+                record["dsa_options"] = session.metadata["dsa_options"]
+                for key in ("dsa_prefill_backend", "dsa_decode_backend"):
+                    record[key] = session.metadata[key]
+                # Keep validation (including the device sync) outside the timer.
+                if not torch.isfinite(out).all().item():
+                    raise RuntimeError("DSA module produced non-finite output")
             record["latencies_ms"] = latencies
             result["measured_forwards"] += 1
             times.extend(latencies)
             del out
+        if is_dsa:
+            measured_calls = observed.get("dsa_calls", 0)
         if step["profile"]:
             try:
                 restore()
@@ -198,6 +234,8 @@ def _run_case(session, capture, case, args, folder, result):
                 result["profile"] = "FAILED"
                 result["profile_error"] = str(exc)
                 traceback.print_exc()
+        if is_dsa:
+            profiled_calls = observed.get("dsa_calls", 0)
         if step["measure"] and case["targets_to_capture"]:
             start_index = len(capture.records)
             hits = len(capture.hits)
@@ -236,6 +274,10 @@ def _run_case(session, capture, case, args, folder, result):
                 record["samples"] = len(capture.records) - start_index
                 if record["samples"] and result["capture"] != "FAILED":
                     result["capture"] = "RECORDED"
+        if is_dsa:
+            record["dsa_calls_by_pass"] = dict(
+                warmup=warmup_calls, benchmark=measured_calls - warmup_calls,
+                profile=profiled_calls - measured_calls, dump=observed.get("dsa_calls", 0) - profiled_calls)
         log(folder / "forwards.jsonl", record)
         del forward
     if not times:
@@ -278,6 +320,30 @@ def _run_case(session, capture, case, args, folder, result):
     result["status"] = "EXECUTED"
 
 
+def _capture_for_group(cases, args, resolved=None):
+    if args.backend == "dsa":
+        from module_models import glm_dsa
+        # The offline candidates cannot predict the device's choice. DSA looks
+        # up the selected entry at forward time. Bind it after resolution and
+        # never copy resolved values back into the user's ServerArgs options.
+        effective = {k: resolved[k] for k in glm_dsa.DSA_FIELDS}
+        for case in cases:
+            active = {**case, **effective}
+            glm_dsa.preflight(active)
+            for key in ("targets_to_capture", "profile_targets"):
+                targets = case.get(key, [])
+                if any(t.get("optional") for t in targets):
+                    case[key] = (glm_dsa.attention_targets(case["phase"], active)
+                                 + [t for t in targets if not t.get("optional")])
+    elif args.backend == "dsv4":
+        from module_models import deepseek_v4
+        deepseek_v4.configure_worker(cases)
+    targets = [t for c in cases for t in c["targets_to_capture"]]
+    capture = Capture(targets, args.dump_root, cases[0]["stage"])
+    capture.install()
+    return capture
+
+
 def execute(cases, args, folder):
     # DAS reads this at module import. The local V4 weights are BF16.
     if args.backend == "dsv4":
@@ -295,6 +361,7 @@ def execute(cases, args, folder):
     capture = None
     free, total = torch.cuda.mem_get_info()
     session = None
+    resolved = None
     try:
         for case in cases:
             result = dict(id=case["id"], phase=case["phase"], module=case["module"], row=case["row"],
@@ -307,18 +374,22 @@ def execute(cases, args, folder):
                           differences=case["differences"], forward="PENDING_DEVICE")
             try:
                 bootstrap()
-                preflight(args.backend)
-                if capture is None:
-                    if args.backend == "dsv4":
-                        from module_models import deepseek_v4
-                        deepseek_v4.configure_worker(cases)
-                    targets = [t for c in cases for t in c["targets_to_capture"]]
-                    capture = Capture(targets, args.dump_root, cases[0]["stage"])
+                if args.backend == "dsa":
+                    preflight(args.backend, case)
+                    result["dsa_options"] = args.dsa_options
+                    if args.check:
+                        if resolved is None:
+                            from module_sglang import resolve_dsa
+                            resolved = resolve_dsa(case, args.seed)
+                        result.update(resolved)
+                else:
+                    preflight(args.backend)
+                if capture is None and (args.backend != "dsa" or args.check):
+                    capture = _capture_for_group(cases, args, resolved)
                 if case.get("flashmla_target"):
                     result["flashmla_target"] = case["flashmla_target"]
                     if case["kv_dtype"] != "fp8_e4m3":
                         raise NotImplementedError("HCU Triton MLA requires FP8 E4M3 KV")
-                capture.install()
                 _, result["native"] = load_native(case["native"])
                 if case["memory"]["weights"] + case["memory"]["cache"] > free:
                     result.update(status="SKIPPED_OOM", reason="weights plus KV exceed free device memory")
@@ -340,8 +411,11 @@ def execute(cases, args, folder):
                         session = Session(case, args.backend, args.seed)
                         torch.cuda.synchronize()
                         result["load_ms"] = (time.perf_counter() - start) * 1000
+                    if capture is None:
+                        capture = _capture_for_group(cases, args, session.metadata)
+                    case["runtime_native_sha256"] = session.metadata["native"]["sha256"]
                     torch.cuda.reset_peak_memory_stats()
-                    with torch.inference_mode():
+                    with torch.inference_mode(), session.observe(case):
                         _run_case(session, capture, case, args, folder, result)
                     result["peak_bytes"] = torch.cuda.max_memory_allocated()
             except Exception as exc:

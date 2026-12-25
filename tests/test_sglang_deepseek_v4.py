@@ -109,6 +109,21 @@ class NativeV4(unittest.TestCase):
         main.hc_post.assert_called_once_with("x", "skip", "post", "comb")
         self.assertIs(main.call_args.kwargs["input_ids_global"], batch.input_ids)
 
+    def test_platform_dspark_stage_and_cuda_output_handle(self):
+        dspark = layer_case("dspark_body_1")
+        dspark["native"]["source"] = dict(layer_stack=True)
+        comm = NS(get_attn_tp_context=Mock())
+        cls = Mock(return_value=Mock(stage_id=1, return_value=("hidden", None)))
+        with patch.dict(sys.modules, {"sglang.srt.layers.layer_boundary": comm}):
+            stage = v4.build(cls, dspark, None, "")
+        self.assertTrue(cls.call_args.kwargs["config"].q_head_norm)
+        self.assertFalse(cls.call_args.kwargs["config"].hc_pre_from_prev_sublayer)
+        batch = NS(input_ids=object())
+        self.assertEqual(v4.invoke(stage, {"hidden_states": "x"}, "pos", batch), "hidden")
+        main = Mock(spec=["hc_post"], return_value=object())
+        self.assertIs(v4.invoke(main, {"hidden_states": "h"}, "pos", batch), main.return_value)
+        main.hc_post.assert_not_called()
+
     def test_draft_batch_keeps_device_prefix_and_cpu_postwrite(self):
         class CpuLength(int):
             def __add__(self, other):

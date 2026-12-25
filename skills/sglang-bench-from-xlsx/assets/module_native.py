@@ -32,7 +32,7 @@ def resolve_backend(case, requested=None):
     return selected, reason, problem
 
 
-def preflight(backend):
+def preflight(backend, case=None):
     """Import the selected backend only in the isolated device process."""
     try:
         if backend == "dsv4":
@@ -40,7 +40,7 @@ def preflight(backend):
             deepseek_v4.preflight()
         elif backend == "dsa":
             from module_models import glm_dsa
-            glm_dsa.preflight()
+            glm_dsa.preflight(case)
         import_module("sglang.srt.layers.attention." + BACKEND_MODULES[backend])
     except (ImportError, OSError, AttributeError) as exc:
         raise NotImplementedError(f"{backend} dependency unavailable: {exc}") from exc

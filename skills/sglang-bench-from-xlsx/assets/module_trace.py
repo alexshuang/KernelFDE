@@ -2,24 +2,12 @@
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
-import inspect
 import math
 import re
 import sys
 
+from module_hosts import public_host_frame
 from module_launch import LaunchProbe
-
-
-def _host_name(frame, fallback):
-    # DAS dual-scope uses an inner closure. Find the enclosing Python launcher
-    # rather than labelling that closure or the tuner as the host.
-    while frame and frame.f_globals is not globals():
-        code = frame.f_code
-        fn = frame.f_globals.get(code.co_name)
-        if inspect.isfunction(fn) and getattr(inspect.unwrap(fn), "__code__", None) is code:
-            return code.co_name
-        frame = frame.f_back
-    return fallback
 
 
 class Markers:
@@ -48,8 +36,11 @@ class Markers:
     def launch(self, frame, name):
         if not self.stack:
             return nullcontext()
-        fallback = self.entries[self.stack[-1]]["host_function"]
-        return self._mark(_host_name(frame, fallback), "triton", name)
+        host = public_host_frame(frame, globals())
+        if host is None:
+            self.problems.add(f"No public host in the selected scope for {name}")
+            return nullcontext()
+        return self._mark(host.f_code.co_name, "triton", name)
 
     def _wrap(self, fn, host, implementation):
         @wraps(fn)
@@ -110,6 +101,7 @@ _NATIVE = {
                       r"flash_attn_fwd(?:_kernel)?|flash::FlashAttnFwd\w*)\b", re.I),
     "flashmla": re.compile(r"\b(?:flash_mla_(?:decode|sparse|prefill|fwd)(?:_kernel)?|"
                            r"flash_mla::(?:decode|sparse|prefill|fwd)_kernel|"
+                           r"gfx93::fwd::sparse_attn_fwd_kernel|"
                            r"(?:sparse|dense)_flash_fwd_kernel)\b", re.I),
 }
 

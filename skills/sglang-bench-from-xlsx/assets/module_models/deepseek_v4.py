@@ -108,6 +108,9 @@ def _configure(case, native, hash_route):
         qk_nope_head_dim=448, qk_rope_head_dim=64, o_groups=groups, o_lora_rank=rank,
         index_head_dim=128, index_n_heads=index_heads, index_topk=index_topk,
         window_size=128, sliding_window=128, compress_ratios=[ratio],
+        q_head_norm=True, hc_pre_from_prev_sublayer=False, vision_n_layers=0,
+        kv_source_layer_ids=[], index_source_layer_ids=[], candidate_topk_blocks=0,
+        candidate_block_size=0, candidate_source_layer_id=-1,
         hc_mult=mult, hc_sinkhorn_iters=20, hc_eps=1e-6, rms_norm_eps=1e-6,
         rope_theta=10000.0, compress_rope_theta=40000.0,
         rope_scaling=dict(rope_type="yarn", factor=1.0, original_max_position_embeddings=65536,
@@ -177,13 +180,22 @@ def preflight():
             raise NotImplementedError("dsv4 requires a supported GPU runtime")
         if envs.SGLANG_HACK_FLASHMLA_BACKEND.get() == "unified_kv_triton":
             raise NotImplementedError("dsv4 single-layer history needs a paged SWA pool")
+        if use_hcu_triton():
+            # Newer DAS uses a BF16 gather by default on HCU. The FP8 Triton
+            # override needs the original paged input. This worker is isolated.
+            gather = envs.SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA
+            if hasattr(gather, "is_set") and not gather.is_set():
+                gather.set(0)
+            if gather.get():
+                raise NotImplementedError("Triton FP8 requires SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA=0")
+            lightop = getattr(envs, "SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER", None)
+            if lightop is not None and lightop.is_set() and lightop.get():
+                raise NotImplementedError("Triton FP8 conflicts with SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER=1")
         mod = import_module("sglang.srt.layers.attention.deepseek_v4_backend" +
                             ("_hip_radix" if is_hip() and not is_hcu() else ""))
         if not any(hasattr(mod, name) for name in _BACKENDS):
             raise NotImplementedError("Missing DAS dsv4 backend")
         if use_hcu_triton():
-            if envs.SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA.get():
-                raise NotImplementedError("Triton FP8 requires SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA=0")
             # The native metadata builder still runs before the kernel dispatch.
             if not callable(getattr(import_module("flash_mla"), "get_mla_metadata", None)):
                 raise NotImplementedError("Missing flash_mla.get_mla_metadata")
@@ -292,9 +304,12 @@ def validate(runner, case, options):
             or pool.sliding_window != 128 or pool.compression_ratios != [case["native"]["compress_ratio"]]):
         raise NotImplementedError("DAS did not construct the requested one-layer V4 cache")
     if case["phase"] in ("target_verify", "dspark"):
+        draft_width = getattr(backend, "speculative_num_draft_tokens", None)
+        if draft_width is None:
+            draft_width = runner.server_args.speculative_num_draft_tokens
         if (not runner.spec_algorithm.is_dspark()
                 or backend.is_dspark_draft != (case["phase"] == "dspark")
-                or runner.server_args.speculative_num_draft_tokens != case["draft_tokens"] + 1):
+                or draft_width != case["draft_tokens"] + 1):
             raise NotImplementedError("DAS resolved a different DSpark role or gamma")
 
     # MQALayer and DSparkAttention call get_attn_backend().forward directly,
@@ -329,8 +344,11 @@ def validate(runner, case, options):
 
 
 def build(cls, case, quant_config, prefix):
-    from sglang.srt.layers.communicator import get_attn_tp_context
     native = case["native"]
+    if native.get("source", {}).get("layer_stack"):
+        from sglang.srt.layers.layer_boundary import get_attn_tp_context
+    else:
+        from sglang.srt.layers.communicator import get_attn_tp_context
     config = SimpleNamespace(**native["params"], max_position_embeddings=case["max_context"])
     args = dict(config=config, layer_id=0, quant_config=quant_config, prefix=prefix)
     if "stage_id" in native:
@@ -345,7 +363,8 @@ def build(cls, case, quant_config, prefix):
 def post_load_weights(layer, case):
     if "stage_id" not in case["native"]:
         from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-        owner = SimpleNamespace(model=SimpleNamespace(layers=[layer], start_layer=0, end_layer=1))
+        owner = SimpleNamespace(model=SimpleNamespace(layers=[layer], start_layer=0, end_layer=1),
+                                vision=None, encoder_only=False, wo_a_fp8=False, modules=layer.modules)
         DeepseekV4ForCausalLM.post_load_weights(owner)
 
 
@@ -358,10 +377,16 @@ def prepare(layer, case, positions, forward_batch):
 
 def invoke(layer, inputs, positions, forward_batch):
     if hasattr(layer, "stage_id"):
-        return layer(positions=positions, forward_batch=forward_batch, **inputs)
-    hidden, residual, post, comb = layer(
+        result = layer(positions=positions, forward_batch=forward_batch, **inputs)
+        # NonCudaDSparkMixin returns (hidden, prev_pre). CUDA hands its
+        # boundary output directly to the native residual stream's final read.
+        return result[0] if isinstance(result, tuple) else result
+    result = layer(
         positions=positions, input_ids=forward_batch.input_ids,
         input_ids_global=forward_batch.input_ids, forward_batch=forward_batch, **inputs)
+    if not isinstance(result, tuple):
+        return result
+    hidden, residual, post, comb = result
     # Native DeepseekV4Model finishes a deferred cross-layer HC at its boundary.
     return layer.hc_post(hidden, residual, post, comb) if residual is not None else hidden
 

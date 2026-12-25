@@ -18,6 +18,8 @@ from pathlib import Path
 from types import CodeType
 import zlib
 
+from module_hosts import PUBLIC_HOST_POLICY, public_host_frame
+
 
 def target_callable(owner, symbol, owner_name=None):
     """Use the same signature for a bound extension during capture and replay."""
@@ -102,6 +104,8 @@ def validate_launch_record(record):
     if (not isinstance(host, str) or not host.isidentifier() or host != symbol
             or not all(part.isidentifier() for part in module.split("."))):
         raise ValueError(f"Invalid host function binding: {record['target']}")
+    if "host_policy" in record and (record["host_policy"] != PUBLIC_HOST_POLICY or host.startswith("_")):
+        raise ValueError(f"Invalid public host binding: {record['target']}")
     if (not isinstance(kernels, list) or not isinstance(verified, bool)
             or any(not isinstance(name, str) or not name.strip() for name in kernels)):
         raise ValueError(f"Invalid launch evidence for {host}")
@@ -342,6 +346,42 @@ def _validate_sparse(inputs, q):
         _validate_sparse_values(ids, cache, lengths, index_name, length_name)
 
 
+def _validate_dsa_host(inputs):
+    """The HIP sparse MLA launchers take strided Q slices and an unscaled KV row."""
+    import torch
+
+    q, rope, kv = (inputs.get(k) for k in ("q_nope", "q_rope", "kv"))
+    d_v = inputs.get("d_v", 512)
+    if (not all(torch.is_tensor(t) and t.ndim == 3 and t.numel() for t in (q, rope, kv))
+            or q.shape[:2] != rope.shape[:2] or q.shape[-1] != d_v or d_v % 128):
+        raise ValueError("Invalid DSA q_nope, q_rope or d_v")
+    if kv.shape[1:] != (1, d_v + rope.shape[-1]) or not kv.is_contiguous():
+        raise ValueError("Expected raw DSA KV [slots, 1, d_v + rope_width]")
+    dtypes = (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    if (q.dtype != rope.dtype or kv.dtype not in dtypes
+            or q.dtype not in (torch.bfloat16, kv.dtype)):
+        raise ValueError("Invalid DSA query or KV dtype")
+    ids = inputs.get("indices")
+    if (not torch.is_tensor(ids) or ids.ndim != 3 or not ids.numel()
+            or ids.shape[:2] != (q.shape[0], 1)):
+        raise ValueError("Expected DSA indices [tokens, 1, topk]")
+    _validate_sparse(inputs, q)
+    maximum = inputs.get("max_topk_length")
+    if maximum is not None and (not isinstance(maximum, int) or not 0 <= maximum <= ids.shape[-1]):
+        raise ValueError("Invalid DSA max_topk_length")
+    # split-K reuses a grow-only list of flat scratch buffer pairs. It may
+    # legitimately be empty before the first launch or on the fused branch.
+    workspace = inputs.get("workspace")
+    if workspace is not None and (
+        not isinstance(workspace, list) or any(
+            not isinstance(pair, tuple) or len(pair) != 2 or any(
+                not torch.is_tensor(buf) or buf.ndim != 1 or not buf.is_contiguous() or buf.dtype != dtype
+                for buf, dtype in zip(pair, (torch.float32, torch.bfloat16)))
+            for pair in workspace)
+    ):
+        raise ValueError("Invalid DSA split-K workspace")
+
+
 def validate_indices(inputs, var_keyword=None, host_function=None):
     """Check the live prefix of CSR and paged inputs, excluding pool padding."""
     if var_keyword is not None:
@@ -351,6 +391,9 @@ def validate_indices(inputs, var_keyword=None, host_function=None):
         if not isinstance(extras, dict):
             raise ValueError(f"Missing or invalid **{var_keyword} argument mapping")
         inputs = {**extras, **inputs}
+    if host_function in ("triton_sparse_mla_fwd", "triton_sparse_mla_decode_splitk"):
+        _validate_dsa_host(inputs)
+        return
     q = inputs.get("q", inputs.get("q_extend"))
     scopes = _V4_HOSTS.get(host_function)
     if host_function is None and "s_q" in inputs:
@@ -436,18 +479,24 @@ def _host_codes(code):
 
 @contextmanager
 def _observe_replay(fn, data, report):
-    """Compare only direct launches of this host, preserving order and repetition."""
+    """Compare launches attributed to this invocation, in their original order."""
     if "host_function" not in data:
         yield
         return
     from module_launch import LaunchProbe
 
     code = getattr(inspect.unwrap(fn), "__code__", None)
-    codes = set(_host_codes(code)) if code is not None else set()
+    # Older sidecars describe direct launches and local closures only.
+    public = data.get("host_policy") == PUBLIC_HOST_POLICY
+    codes = set(_host_codes(code)) if not public and code is not None else set()
     names = []
 
     def observe(frame, kernel_name):
-        if frame is not None and frame.f_code in codes:
+        if public:
+            host = public_host_frame(frame, globals())
+            if host is not None and host.f_code is code:
+                names.append(kernel_name)
+        elif frame is not None and frame.f_code in codes:
             names.append(kernel_name)
 
     with LaunchProbe(observe) as probe:
@@ -456,7 +505,7 @@ def _observe_replay(fn, data, report):
     if probe.untracked_launches:
         reasons.append(f"{probe.untracked_launches} untracked native launches during replay")
     if not names:
-        reasons.append("No direct host launches observed during replay")
+        reasons.append("No launches attributed to this host during replay")
     if not data["kernels_verified"]:
         reasons.append("Original launch sequence unverified")
     if not reasons and names != data["kernels"]:

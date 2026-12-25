@@ -1,4 +1,4 @@
-"""Single-device DAS 0.5.18 adapter. Importable on the generation host without Torch."""
+"""Single-device DAS one_batch adapter. No Torch imports on the generator."""
 
 import copy
 import json
@@ -155,6 +155,68 @@ def _loading(bench, case):
         bench.ModelConfig._derive_model_shapes = derive
 
 
+def _resolve_args(bench, options, case):
+    """Keep the input record pristine, including absent DSA overrides."""
+    args = bench.ServerArgs(**options)
+    args.resolve_once()
+    if hasattr(bench, "resolving_view"):
+        # f0de515110 keeps declarations in a separate overlay. In particular
+        # args.page_size can remain None after a successful resolve_once.
+        from sglang.srt.arg_groups.model_override_base import attention_backends_of
+        cfg = bench.resolving_view(args)
+        backends = attention_backends_of(cfg)
+    else:  # DAS a031c979a4
+        cfg = args
+        backends = args.get_attention_backends()
+    if backends != (options["attention_backend"],) * 2:
+        raise NotImplementedError(f"DAS changed the requested backend to {backends}")
+    if options.get("page_size") and cfg.page_size != options["page_size"]:
+        raise NotImplementedError(f"DAS changed the requested page size to {cfg.page_size}")
+    if options["attention_backend"] == "dsa":
+        _special(case).check_resolved(cfg, options)
+    return args, cfg
+
+
+def resolve_dsa(case, seed):
+    """Preflight a GLM case through the installed DAS resolver without publishing it."""
+    from sglang.benchmark import one_batch as bench
+
+    with tempfile.TemporaryDirectory(prefix="sglang-xlsx-check-") as directory:
+        path = Path(directory)
+        (path / "config.json").write_text(json.dumps(_config(case)), encoding="utf-8")
+        options = _server_options(case, "dsa", seed, path)
+        _, cfg = _resolve_args(bench, options, case)
+        keys = _special(case).DSA_FIELDS
+        return dict(dsa_options={k: options[k] for k in keys if k in options},
+                    **{k: getattr(cfg, k) for k in keys})
+
+
+def _load(bench, options, case):
+    args, cfg = _resolve_args(bench, options, case)
+    # A native page size may only be known after resolution. Rebuild the
+    # declaration with the aligned budget before publishing worker config.
+    capacity = _token_budget(case, cfg.page_size)
+    if capacity != options["max_total_tokens"]:
+        args, cfg = _resolve_args(bench, dict(options, max_total_tokens=capacity), case)
+        if capacity != _token_budget(case, cfg.page_size):
+            raise RuntimeError("DAS changed the page size after KV budget alignment")
+    bench._set_envs_and_config(args)
+    ports = bench.PortArgs.init_new(args)
+    if hasattr(bench, "_init_process_global_configs"):
+        # Follow one_batch.latency_test. The one-rank worker is its own
+        # scheduler. ModelRunner and its layers read this published config.
+        ranks = bench.SpawnRanks(
+            world_rank=bench.spawn_world_rank(args, tp_rank=0, pp_rank=0), gpu_id=0)
+        bench.publish(args, role="scheduler", ranks=ranks)
+        bench._init_process_global_configs()
+    else:
+        bench.initialize_moe_config(args)
+        bench.initialize_fp8_gemm_config(args)
+        bench.initialize_fp4_gemm_config(args)
+    wrapped, _ = bench.load_model(args, ports, gpu_id=0, tp_rank=0)
+    return wrapped.torch_runner
+
+
 def _initialize(bench, options, case):
     from module_models.entry import EntryClass
     from sglang.srt.models.registry import ModelRegistry
@@ -171,27 +233,7 @@ def _initialize(bench, options, case):
     elif case["family"] == "v4":
         registration = special.loading(bench, case, EntryClass)
     with registration, _loading(bench, case):
-        args = bench.ServerArgs(**options)
-        args.resolve_once()
-        if args.get_attention_backends() != (options["attention_backend"],) * 2:
-            raise NotImplementedError(f"DAS changed the requested backend to {args.get_attention_backends()}")
-        if options.get("page_size") and args.page_size != options["page_size"]:
-            raise RuntimeError(f"DAS changed the requested page size to {args.page_size}")
-        # Unknown page size: let DAS resolve it first. Reconstruct args with
-        # the page-aligned cap before publishing runtime_context.
-        capacity = _token_budget(case, args.page_size)
-        if capacity != options["max_total_tokens"]:
-            args = bench.ServerArgs(**dict(options, max_total_tokens=capacity))
-            args.resolve_once()
-            if args.get_attention_backends() != (options["attention_backend"],) * 2:
-                raise NotImplementedError("DAS overrode the selected backend after page alignment")
-        bench._set_envs_and_config(args)
-        ports = bench.PortArgs.init_new(args)
-        bench.initialize_moe_config(args)
-        bench.initialize_fp8_gemm_config(args)
-        bench.initialize_fp4_gemm_config(args)
-        wrapped, _ = bench.load_model(args, ports, gpu_id=0, tp_rank=0)
-    runner = wrapped.torch_runner
+        runner = _load(bench, options, case)
     if type(runner.model) is not EntryClass or runner.model_config.num_hidden_layers != 1:
         raise RuntimeError("SGLang did not load the one-block external model")
     backend = runner.attn_backend
@@ -402,6 +444,15 @@ def _batch(bench, runner, case, step):
             extend_start_loc=torch.tensor([0, *accumulate(query[:-1])], dtype=torch.int32, device=device),
             extend_prefix_lens_cpu=prefix, extend_seq_lens_cpu=query,
         )
+    if hasattr(bench.ForwardBatch, "global_num_token_non_padded_cpu"):
+        # The new eager runner derives the local count itself.
+        from sglang.srt.model_executor.forward_batch_info import enable_num_token_non_padded
+        kwargs["global_num_token_non_padded_cpu"] = count
+        if enable_num_token_non_padded():
+            kwargs["global_num_token_non_padded"] = torch.tensor(count, dtype=torch.int32, device=device)
+    else:
+        kwargs.update(num_token_non_padded=torch.tensor(count, dtype=torch.int32, device=device),
+                      num_token_non_padded_cpu=count)
     batch = bench.ForwardBatch(
         forward_mode=getattr(ForwardMode, mode), batch_size=len(rows),
         input_ids=torch.randint(256, (count,), dtype=torch.int64, device=device),
@@ -409,14 +460,17 @@ def _batch(bench, runner, case, step):
         seq_lens=torch.tensor(seq, dtype=torch.int32, device=device), seq_lens_sum=sum(seq),
         seq_lens_cpu=torch.tensor(seq, dtype=torch.int32, device="cpu"),
         positions=positions, out_cache_loc=locations,
-        num_token_non_padded=torch.tensor(count, dtype=torch.int32, device=device),
-        num_token_non_padded_cpu=count, spec_algorithm=getattr(bench.SpeculativeAlgorithm, algorithm),
+        spec_algorithm=getattr(bench.SpeculativeAlgorithm, algorithm),
         capture_hidden_mode=capture, **kwargs,
     )
     batch.spec_info = _spec_input(torch, batch, case, step, lengths, rows,
                                   runner.req_to_token_pool.req_to_token)
     if case["family"] == "v4":
         _special(case).prepare_batch(bench, runner, case, batch, step)
+    if hasattr(batch, "kv_loc_plan"):
+        # Mirror ForwardBatch.init_new after the speculative window is known.
+        translator = runner.kv_index_translator
+        translator.own_plan(batch).bind(batch, translator)
     return batch
 
 
@@ -510,6 +564,13 @@ class Session:
             "native": runner.model.provenance, "observed": runner.model.observed,
             "vision_backend": options.get("mm_attention_backend"),
         }
+        if backend == "dsa":
+            self.metadata.update(self.special.metadata(runner, options))
+
+    def observe(self, case):
+        if self.backend == "dsa":
+            return self.special.observe(self.runner, case, self.metadata)
+        return nullcontext()
 
     def prepare(self, case, step):
         if case["group"] != self.group:
@@ -530,6 +591,7 @@ class Session:
                     torch, runner.token_to_kv_pool, batch.out_cache_loc, runner.page_size
                 )
             runner.model.prepare(case, batch)
+            runner.model.observed["forward_mode"] = batch.forward_mode.name
             if self.backend in ("fa3", "dsa"):
                 runner.attn_backend.speculative_step_id = step["substep"]
             self.metadata.update(forward_mode=batch.forward_mode.name,
@@ -538,7 +600,12 @@ class Session:
 
         @torch.no_grad()
         def run():
-            return runner.forward(batch).logits_output.hidden_states
+            if self.backend == "dsa":
+                runner.model.observed.pop("dsa_entry", None)
+            out = runner.forward(batch).logits_output.hidden_states
+            if self.backend == "dsa":
+                self.special.check_dispatch(runner, case, batch)
+            return out
 
         def restore():
             runner.model.reset_inputs()

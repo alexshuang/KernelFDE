@@ -8,34 +8,86 @@ import subprocess
 import sys
 import time
 
-from module_native import BACKEND_MODULES
+from module_native import BACKEND_MODULES, SPECIAL
 from module_schedule import build_groups, summary
 
 
-def parse(argv):
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("config", type=Path)
-    p.add_argument("positional_backend", nargs="?", choices=BACKEND_MODULES,
-                   help="default: select the native backend for each module")
-    p.add_argument("--attention-backend", choices=BACKEND_MODULES)
+DSA_FIELDS = ("dsa_prefill_backend", "dsa_decode_backend")
+
+
+def _parser(config, cfg):
+    defaults = sorted({SPECIAL.get(c["family"], "triton") for c in cfg["cases"]})
+    supported = defaults + (["fa3"] if "triton" in defaults else [])
+    backends = "{" + ",".join(supported) + "}"
+    prog = config.with_suffix(".sh").name
+    examples = [f"  bash {prog} --dry-run", f"  bash {prog} --repeat 10 --no-dump"]
+    if "triton" in defaults:
+        examples.append(f"  bash {prog} fa3")
+    if "dsv4" in defaults:
+        examples.extend([f"  SGLANG_HACK_FLASHMLA_BACKEND=triton bash {prog}",
+                         "DSV4 uses native defaults unless overridden via the HCU environment."])
+    choices = cfg.get("dsa_choices", {})
+    if choices:
+        examples.append("DSA choices from " + cfg.get("dsa_choice_source", "the generated worksheet"))
+        if all("triton" in choices[k] for k in DSA_FIELDS):
+            examples.extend([f"  bash {prog} dsa triton,triton",
+                             f"  bash {prog} --dsa-prefill-backend triton --dsa-decode-backend triton",
+                             "DSA triton requires ROCm/HIP."])
+        else:
+            examples.extend([f"  bash {prog} dsa",
+                             "The selected SGLang source does not support Triton for both DSA stages."])
+        if "triton_sparse_mla" in choices[DSA_FIELDS[0]]:
+            examples.append("triton_sparse_mla requires CUDA SM90+ and <=32 Q heads per rank, "
+                            "even when initializing decode. It cannot be paired with HIP triton.")
+        examples.append("Omitted DSA fields are left to SGLang (device and KV dtype dependent).")
+    p = argparse.ArgumentParser(
+        prog=prog, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=f"{cfg['model']} | {cfg['sheet']} | {cfg['stage']} | default: {', '.join(defaults)}",
+        epilog="Examples and device notes\n" + "\n".join(examples))
+
+    def positional_backend(value):
+        if choices and "," in value:
+            raise argparse.ArgumentTypeError(
+                f"expected dsa PREFILL,DECODE. See 'bash {prog} -h' for supported pairs.")
+        return value
+
+    p.add_argument("positional_backend", nargs="?", type=positional_backend,
+                   choices=BACKEND_MODULES, metavar=backends,
+                   help="omit to select each module's native backend")
+    p.add_argument("--attention-backend", choices=BACKEND_MODULES, metavar=backends,
+                   action="append", help="equivalent to the first positional argument")
+    if choices:
+        p.add_argument("dsa_pair", nargs="?", metavar="PREFILL,DECODE",
+                       help="optional second argument after dsa, in this order on both stages")
+        for key in DSA_FIELDS:
+            p.add_argument("--" + key.replace("_", "-"), action="append",
+                           metavar="NAME", help="Choices: " + ", ".join(choices[key]))
     p.add_argument("--module")
-    p.add_argument("--phase", choices=["prefill", "decode", "target_verify", "draft_decode",
-                                        "draft_extend", "dspark"])
+    phases = sorted({c["phase"] for c in cfg["cases"]})
+    p.add_argument("--phase", choices=phases)
     p.add_argument("--row", type=int, help="select an Excel row, including a non-default KV depth")
     p.add_argument("--seed", type=int)
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--repeat", type=int, default=5, help="timed forwards per workload (default: 5)")
-    p.add_argument("--rounds", type=int, default=1, help="decode rounds starting at the Excel context")
+    decode = cfg["stage"] == "decode"
+    p.add_argument("--rounds", type=int, default=1,
+                   help="decode rounds starting at the Excel context" if decode else argparse.SUPPRESS)
     p.add_argument("--one-chunk", action="store_true",
-                   help="legacy prefill mode: first chunk of each source row, including all slices")
+                   help=argparse.SUPPRESS if decode else "first chunk of every source row, including all slices")
     p.add_argument("--page-size", type=int, default=os.environ.get("PAGE_SIZE"))
     p.add_argument("--no-dump", action="store_true")
-    p.add_argument("--profile", action=argparse.BooleanOptionalAction, default=True,
+    # Login nodes may use a pre-3.9 argparse for help and offline planning.
+    # Both actions write the same destination so the last flag wins.
+    p.add_argument("--profile", action="store_true", default=True,
                    help="collect an independent device trace (default: enabled)")
-    p.add_argument("--profile-stage", choices=["all", "prefill", "decode"], default="all")
+    p.add_argument("--no-profile", dest="profile", action="store_false",
+                   help="skip the independent device trace")
+    p.add_argument("--profile-stage", choices=["all", cfg["stage"]], default="all")
     p.add_argument("--profile-record-shapes", action="store_true")
-    p.add_argument("--profile-start-step", type=int, default=0)
-    p.add_argument("--profile-steps", type=int, default=1)
+    p.add_argument("--profile-start-step", type=int, default=0,
+                   help="first step (default: 0)" if decode else argparse.SUPPRESS)
+    p.add_argument("--profile-steps", type=int, default=1,
+                   help="number of steps (default: 1)" if decode else argparse.SUPPRESS)
     p.add_argument("--profile-prefix", "--profile-filename-prefix", default="profile")
     p.add_argument("--tag", default="", help="optional label for comparing builds or backends")
     p.add_argument("--result-dir", type=Path, help="override the run parent and shared CSV root")
@@ -43,10 +95,63 @@ def parse(argv):
     task.add_argument("--dry-run", action="store_true", help="inspect groups and dimensions, offline")
     task.add_argument("--check", action="store_true", help="probe imports, symbols and device memory")
     p.add_argument("--worker", nargs=3, help=argparse.SUPPRESS)
-    args = p.parse_args(argv)
+    return p
+
+
+def parse(argv):
+    # Keep offline help available. When present, the installed declarations
+    # take precedence in both directions, without importing SGLang or Torch.
+    if not argv:
+        raise SystemExit("Run the worksheet .sh script with --help")
+    config = Path(argv[0])
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    if cfg.get("schema") != 2:
+        raise SystemExit("expected a native module plan, regenerate this worksheet with --sglang-root")
+    if cfg.get("dsa_choices") and any(v in ("-h", "--help") for v in argv[1:]):
+        from module_models.glm_dsa import dsa_choices
+        from module_source import installed_tree
+        try:
+            tree = installed_tree()
+            if tree:
+                cfg["dsa_choices"] = dsa_choices(tree)
+                cfg["dsa_choice_source"] = str(tree.python / "sglang")
+        except (ValueError, SyntaxError, ImportError) as exc:
+            cfg["dsa_choice_source"] = f"the generated worksheet (installed options unavailable: {exc})"
+    p = _parser(config, cfg)
+    parse_args = getattr(p, "parse_intermixed_args", p.parse_args)
+    args = parse_args(argv[1:])
+    args.config = config
+    if len(set(args.attention_backend or [])) > 1:
+        p.error("conflicting attention backends")
+    args.attention_backend = (args.attention_backend or [None])[0]
     if args.attention_backend and args.positional_backend and args.positional_backend != args.attention_backend:
         p.error("conflicting attention backends")
     args.requested_backend = args.attention_backend or args.positional_backend
+    args.dsa_options = {}
+    pair = getattr(args, "dsa_pair", None)
+    parts = [v.strip() for v in pair.split(",")] if pair is not None else []
+    if pair is not None and (args.positional_backend != "dsa" or len(parts) != 2 or not all(parts)):
+        p.error("expected dsa PREFILL,DECODE with two nonempty values")
+    for i, key in enumerate(DSA_FIELDS):
+        values = getattr(args, key, None) or []
+        if parts:
+            values.append(parts[i])
+        if not values:
+            continue
+        flag = "--" + key.replace("_", "-")
+        if args.requested_backend not in (None, "dsa"):
+            p.error(f"{flag} requires the dsa attention backend")
+        if len(set(values)) != 1:
+            p.error(f"conflicting values for {flag}")
+        args.dsa_options[key] = values[0]
+    if args.dsa_options:
+        from module_models.glm_dsa import check_source_choices
+        from module_source import installed_tree
+        try:
+            tree = installed_tree()
+            check_source_choices(tree, args.dsa_options, choices=None if tree else cfg["dsa_choices"])
+        except (NotImplementedError, ValueError, ImportError) as exc:
+            p.error(str(exc))
     if min(args.warmup, args.profile_start_step) < 0 or min(args.rounds, args.repeat, args.profile_steps) < 1:
         p.error("invalid timing or profile window")
     if args.page_size is not None and args.page_size <= 0:
@@ -54,9 +159,6 @@ def parse(argv):
     if args.row is not None and args.row <= 0:
         p.error("--row must be positive")
     root = args.config.resolve().parent
-    cfg = json.loads(args.config.read_text(encoding="utf-8"))
-    if cfg.get("schema") != 2:
-        p.error("expected a native module plan, regenerate this worksheet with --sglang-root")
     if args.one_chunk and cfg["stage"] != "prefill":
         p.error("--one-chunk applies to prefill")
     if args.profile and args.profile_stage not in ("all", cfg["stage"]):
@@ -78,6 +180,8 @@ def parse(argv):
     except ValueError as exc:
         p.error(str(exc))
     backends = {g[0]["backend"] for g in groups}
+    if args.dsa_options and "dsa" not in backends:
+        p.error("DSA options require a DSA module")
     args.backend = next(iter(backends)) if len(backends) == 1 else "mixed"
     return args, cfg, groups
 
@@ -123,6 +227,7 @@ def main(argv):
         return 0
     plan = dict(workbook=cfg["workbook"], sheet=cfg["sheet"], backend=args.backend,
                 requested_backend=args.requested_backend,
+                dsa_options=args.dsa_options,
                 model=cfg["model"], original_backends=cfg["original_backends"],
                 notes=cfg["notes"], logical_layers="one native layer per source module",
                 initialization_count=sum(not g[0].get("unsupported_reason") for g in groups),

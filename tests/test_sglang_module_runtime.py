@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SKILL = Path(__file__).resolve().parents[1] / "skills/sglang-bench-from-xlsx"
 sys.path[:0] = [str(SKILL / "assets"), str(SKILL / "scripts")]
@@ -135,11 +135,11 @@ class NativeLayerTest(unittest.TestCase):
                 return hidden_states.value
 
         tensor = Tensor()
-        case = dict(family="qwen", native={"class_name": "Native"})
+        case = dict(family="qwen", native={"class_name": "Native", "source": {"layer_stack": True}})
         config = SimpleNamespace(workload=case)
         batch = SimpleNamespace(positions=Tensor())
         model_adapter = SimpleNamespace(
-            build=lambda cls, *args: cls(),
+            build=Mock(side_effect=lambda cls, *args: cls()),
             prepare=lambda *args: dict(hidden_states=tensor),
             invoke=lambda layer, inputs, *args: layer.forward(**inputs))
         fake = SimpleNamespace(nn=SimpleNamespace(Module=object), is_tensor=lambda x: isinstance(x, Tensor))
@@ -153,6 +153,8 @@ class NativeLayerTest(unittest.TestCase):
             entry.load_native = lambda _: (Native, {"file": "fixture.py"})
             entry.adapter_for = lambda _: model_adapter
             model = entry.EntryClass(config)
+            self.assertEqual(model_adapter.build.call_args.args[1]["native"]["source"], {"file": "fixture.py"})
+            self.assertTrue(case["native"]["source"]["layer_stack"])
             self.assertIs(type(model.layer), Native)
             self.assertIs(model.layer.forward.__func__, Native.forward)
             model.prepare(case, batch)

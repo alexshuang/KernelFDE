@@ -27,6 +27,39 @@ def inside(root, rel):
     return path
 
 
+def check_interface(script, cfg, cmd):
+    """Verify public options without loading SGLang or resolving hardware defaults."""
+    def run(*args):
+        return subprocess.check_output(cmd + list(args), cwd=script.parent,
+                                       encoding="utf-8", env=utf8_env())
+
+    help_text = run("-h")
+    if (script.name not in help_text or "--worker" in help_text
+            or script.with_suffix(".json").name in help_text or run("--help") != help_text):
+        raise ValueError(f"incorrect launcher help: {script}")
+    glm = any(c["family"] == "glm" for c in cfg["cases"])
+    for flag in ("--dsa-prefill-backend", "--dsa-decode-backend"):
+        if (flag in help_text) != glm:
+            raise ValueError(f"incorrect visibility for {flag} in {script}")
+    if not glm:
+        return
+    choices = cfg["dsa_choices"]
+    if "dsa triton,triton" in help_text:
+        short = json.loads(run("dsa", "triton,triton", "--dry-run"))
+        long = json.loads(run("--attention-backend", "dsa", "--dsa-prefill-backend", "triton",
+                              "--dsa-decode-backend", "triton", "--dry-run"))
+        if short != long or short["dsa_options"] != dict.fromkeys(choices, "triton"):
+            raise ValueError(f"DSA sub-backend syntax mismatch: {script}")
+        for group in short["groups"]:
+            for case in group["cases"]:
+                if case.get("unsupported_reason") or not cfg["capture_attention"]:
+                    continue
+                expected = ("triton_sparse_mla_decode_splitk" if case["phase"] in ("decode", "draft_decode")
+                            else "triton_sparse_mla_fwd")
+                if expected not in case["targets_to_capture"]:
+                    raise ValueError(f"missing DSA candidate {expected} in {script}/{case['id']}")
+
+
 def check_host(folder, item, shell):
     script = inside(folder, item["script"])
     cfg = read(script.with_suffix(".json"))
@@ -44,18 +77,23 @@ def check_host(folder, item, shell):
     if (len(cases) != int(item["cases"]) or len(scheduled) != int(item.get("default_cases", item["cases"]))
             or not scheduled):
         raise ValueError(f"manifest count mismatch: {script}")
+    launcher = [sys.executable, "-B", "module_runner.py", script.with_suffix(".json").name]
+    check_interface(script, cfg, launcher)
     checks = [(backend, []) for backend in (None, "triton", "fa3", "dsa", "dsv4")]
     # Also exercise every source slice omitted from the default profile.
     if len(scheduled) < len(cases):
         checks.append((None, ["--one-chunk"]))
     for requested, options in checks:
         expected = cases if options else scheduled
-        cmd = [sys.executable, "-B", "module_runner.py", script.with_suffix(".json").name]
+        cmd = launcher.copy()
         if requested is not None:
             cmd.append(requested)
         plan = json.loads(subprocess.check_output(cmd + options + ["--dry-run"], cwd=script.parent,
                                                   encoding="utf-8", env=utf8_env()))
         planned = [c for group in plan["groups"] for c in group["cases"]]
+        if plan.get("dsa_options") or any("dsa_prefill_backend" in c or "dsa_decode_backend" in c
+                                          for c in planned):
+            raise ValueError(f"implicit DSA options injected into {script}")
         actual = {c["id"]: c for c in planned}
         if not plan["profile"] or plan["repeat"] != 5:
             raise ValueError(f"unexpected timing defaults: {script}")
@@ -107,6 +145,30 @@ def utf8_env():
     return env
 
 
+def _verify_native(expected, row):
+    """Bind the executed class to the sheet and to the worker's independent load."""
+    actual = row.get("runtime", {}).get("native") or {}
+    loaded = row.get("native") or {}
+    # V4 can inherit forward from another file while the alias stays unchanged.
+    def digests(source):
+        return {k: v["sha256"] for k, v in source.get("variants", {}).items()}
+
+    changed = actual.get("sha256") != expected["sha256"] or digests(actual) != digests(expected)
+    # Older, exact runs predate match metadata and the separate load record.
+    keys = ("module", "class_name", "sha256", "forward_line", "expected_sha256", "match", "variants")
+    if changed or "native" in row:
+        if any(loaded.get(k) != actual.get(k) for k in keys):
+            raise ValueError(f"native source mismatch at worker load: {row['id']}")
+    if (not actual.get("sha256")
+            or any(actual.get(k) != expected[k] for k in ("module", "class_name"))
+            or not isinstance(actual.get("forward_line"), int) or actual["forward_line"] <= 0
+            or (not changed and actual["forward_line"] != expected["forward_line"])
+            or actual.get("match", "exact") != ("compatible" if changed else "exact")
+            or actual.get("expected_sha256", None if changed else actual["sha256"]) != expected["sha256"]):
+        raise ValueError(f"native source mismatch: {row['id']}")
+    return actual
+
+
 def verify_run(run, script, args, baseline):
     from module_replay import metadata
 
@@ -117,13 +179,20 @@ def verify_run(run, script, args, baseline):
     if (len(rows) != len(result["cases"]) or not rows.keys() <= plans.keys()
             or rows.keys() != {c["id"] for g in result["groups"] for c in g["cases"]}):
         raise ValueError("unexpected, duplicated or missing run cases")
+    # Verify the device source before replaying any sample from that run.
+    sources = {cid: _verify_native(plans[cid]["native"]["source"], r)
+               for cid, r in rows.items() if r["status"] == "EXECUTED"}
     samples = lines(run / "captures.jsonl")
     forwards = lines(run / "forwards.jsonl")
     replayed = set()
     for sample in samples:
         pt = Path(sample["path"])
-        if sample["case_id"] not in rows:
+        cid = sample["case_id"]
+        if cid not in rows:
             raise ValueError(f"unknown sample case: {pt}")
+        if cid in sources and (sample.get("native_sha256") != sources[cid]["sha256"]
+                               or sample.get("backend") != scheduled[cid]["backend"]):
+            raise ValueError(f"wrong sample source: {cid}")
         if "replay_match" in sample:
             from module_replay import digest, file_digest, sample_difference, validate_launch_record
             if "host_function" in sample:
@@ -145,6 +214,7 @@ def verify_run(run, script, args, baseline):
             if difference:
                 continue
         elif (info["target"] != sample["target"] or info["case_id"] != sample["case_id"]
+                or info.get("native_sha256") != sample.get("native_sha256")
                 or any(info[k] != sample[k] for k in
                        ("pt_sha256", "tensors", "arguments_sha256"))):
             raise ValueError(f"sample binding mismatch: {pt}")
@@ -173,10 +243,6 @@ def verify_run(run, script, args, baseline):
             continue
         if r["status"] != "EXECUTED":
             continue
-        expected = plans[cid]["native"]["source"]
-        native = r["runtime"]["native"]
-        if not all(native.get(k) == expected[k] for k in ("class_name", "sha256", "module", "forward_line")):
-            raise ValueError(f"native source mismatch: {cid}")
         records = [s for s in samples if s["case_id"] == cid]
         hosts = [s for s in records if "host_function" in s]
         if hosts:
@@ -185,8 +251,16 @@ def verify_run(run, script, args, baseline):
             reasons = [s["kernel_verification_reason"] for s in hosts if not s["kernels_verified"]]
             r["kernel_verification_reason"] = " | ".join(dict.fromkeys(reasons))
         measured = [s for s in forwards if s["id"] == cid and s["measure"]]
-        if any(s.get("native_sha256") != expected["sha256"] or s.get("backend") != backend for s in records):
-            raise ValueError(f"wrong sample source: {cid}")
+        if backend == "dsa" and "dsa_options" in result:
+            options = result["dsa_options"]
+            if (r["runtime"].get("dsa_options") != options
+                    or any(r["runtime"].get(k) != v for k, v in options.items())):
+                raise ValueError(f"DSA request and runtime differ: {cid}")
+            for step in measured:
+                obs = step["observed"]
+                if (step.get("dsa_options") != options or not obs.get("forward_mode")
+                        or not obs.get("dsa_impl") or not obs.get("dsa_entry") or not obs.get("dsa_calls")):
+                    raise ValueError(f"incomplete DSA dispatch evidence: {cid}")
         if (not measured or r["measured_forwards"] != len(measured)
                 or r["runtime"]["backend"] != backend or any(m.get("backend") != backend for m in measured)
                 or r["runtime"]["layer_count"] != 1):
@@ -285,14 +359,14 @@ def _verify_triton(result, events):
                         "case_id", "row", "round", "substep", "host_function", "logical_kernel",
                         "kernel", "device", "stream", "start_us", "duration_us", "correlation"))):
                 raise ValueError(f"unexpected Triton event in {detail}")
-            totals[tuple(row[k] for k in TRITON_KEY)].append(float(row["duration_us"]))
+            totals[tuple(row.get(k, "") for k in TRITON_KEY)].append(float(row["duration_us"]))
     if events:
         raise ValueError("target Triton event missing from trace details")
     path = root / "triton_summary.csv"
     if str(path) != result.get("triton_summary"):
         raise ValueError(f"missing Triton summary reference: {path}")
     for row in _csv_rows(path):
-        values = totals.pop(tuple(row[k] for k in TRITON_KEY), [])
+        values = totals.pop(tuple(row.get(k, "") for k in TRITON_KEY), [])
         if (not values or int(row["calls"]) != len(values)
                 or not isclose(float(row["total_us"]), sum(values))
                 or not isclose(float(row["mean_us"]), mean(values))):
@@ -313,7 +387,8 @@ def verify_reports(run, result):
     targets = defaultdict(list)
     triton_events = {}
     seen = set()
-    key = ("case_id", "implementation", "host_function", "logical_kernel", "kernel", "device")
+    from module_profile import DSA_FIELDS
+    key = ("case_id", "implementation", "host_function", "logical_kernel", "kernel", "device") + DSA_FIELDS
     for index, group in enumerate(result["groups"]):
         directory = run / f"group_{index:03d}"
         rows = list(_csv_rows(directory / "benchmark.csv"))
@@ -351,7 +426,7 @@ def verify_reports(run, result):
             seen.add(event)
             if r["implementation"] == "triton":
                 triton_events[event] = r
-            targets[tuple(r[k] for k in key)].append(float(r["duration_us"]))
+            targets[tuple(r.get(k, "") for k in key)].append(float(r["duration_us"]))
         if profiled != expected:
             raise ValueError(f"missing profiler rows: {directory}")
     if combined != list(_csv_rows(run / "benchmark_summary.csv")):
@@ -361,7 +436,7 @@ def verify_reports(run, result):
         if not targets:
             raise ValueError("kernel summary without attributed kernels")
         for row in _csv_rows(path):
-            values = targets.pop(tuple(row[k] for k in key), [])
+            values = targets.pop(tuple(row.get(k, "") for k in key), [])
             if (not values or row["run_id"] != result["run_id"] or int(row["calls"]) != len(values)
                     or not isclose(float(row["total_us"]), sum(values))
                     or not isclose(float(row["mean_us"]), mean(values))):
@@ -410,7 +485,7 @@ def main():
             r = results.get(c["id"], {})
             sparse = c["default_backend"]
             requirements = {
-                "dsa": "DSATokenToKVPool + Index-K, FlashMLA, HCU lightop / CUDA DeepGEMM",
+                "dsa": "DSATokenToKVPool + Index-K, selected DSA kernels, HCU lightop / CUDA DeepGEMM",
                 "dsv4": "DeepSeekV4TokenToKVPool + paged SWA, native dsv4 kernels",
             }
             records.append(dict(workbook=item["workbook"], sheet=cfg["sheet"], case_id=c["id"],
@@ -429,7 +504,11 @@ def main():
                 capture=r.get("capture", ""), profile=r.get("profile", ""), replay=r.get("replay", ""),
                 calibration=r.get("calibration", ""), differences=" | ".join(c["differences"])))
             if run_meta:
-                records[-1].update(kernels_verified=r.get("kernels_verified", ""),
+                source = r.get("runtime", {}).get("native") or r.get("native") or {}
+                records[-1].update(expected_sha256=records[-1]["source_sha256"],
+                                   source_sha256=source.get("sha256", ""),
+                                   source_match=source.get("match", "exact" if source else ""),
+                                   kernels_verified=r.get("kernels_verified", ""),
                                    kernel_verification_reason=r.get("kernel_verification_reason", ""))
         sys.path.pop(0)
     if not records:

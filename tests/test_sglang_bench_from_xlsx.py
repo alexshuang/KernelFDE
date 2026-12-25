@@ -209,6 +209,27 @@ class SGLangBenchTests(unittest.TestCase):
             r = subprocess.run(cmd + flags + ["--dry-run"], capture_output=True)
             self.assertNotEqual(r.returncode, 0, flags)
 
+    def test_dsa_options_are_read_from_source_without_import(self):
+        with patch.object(sys, "path", [str(CLI.parents[1] / "assets"), *sys.path]):
+            from module_models.glm_dsa import dsa_choices as read_choices
+        tree = Mock()
+        tree.read_file.return_value = b"""
+raise RuntimeError("must not import")
+class Options:
+    dsa_prefill_backend: A[str, Arg(choices=["p", "both"])] = None
+    dsa_decode_backend: A[str, Arg(choices=["d", "both"])] = None
+"""
+        self.assertEqual(read_choices(tree), dict(dsa_prefill_backend=["p", "both"],
+                                                   dsa_decode_backend=["d", "both"]))
+        tree.read_file.side_effect = [ValueError("legacy layout"), b"""
+DSA_CHOICES = ["legacy"]
+class ServerArgs:
+    dsa_prefill_backend: A[str, Arg(choices=DSA_CHOICES)] = None
+    dsa_decode_backend: A[str, Arg(choices=DSA_CHOICES)] = None
+"""]
+        self.assertEqual(read_choices(tree), dict(dsa_prefill_backend=["legacy"],
+                                                   dsa_decode_backend=["legacy"]))
+
     def test_generation_and_revision_selection_need_a_project(self):
         from test_sglang_module_workbook import short
         write_workbook(self.workbook, short())

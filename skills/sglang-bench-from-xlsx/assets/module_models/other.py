@@ -1,4 +1,4 @@
-"""DAS 0.5.18 native boundaries for HYV3, Kimi and GLM-5 DSA.
+"""DAS native boundaries for HYV3, Kimi and GLM-5 DSA.
 
 Only the device worker imports model code. The worksheet describes the
 constructor dimensions and input state. All layer computation stays in DAS.
@@ -162,7 +162,10 @@ def build(cls, case, quant_config, prefix):
         args["is_nextn"] = case["module"] == "nextn_moe_layer"
     layer = cls(**args)
     if case["family"] in ("kimi", "glm"):
-        from sglang.srt.layers.communicator import get_attn_tp_context
+        if native.get("source", {}).get("layer_stack"):
+            from sglang.srt.layers.layer_boundary import get_attn_tp_context
+        else:
+            from sglang.srt.layers.communicator import get_attn_tp_context
 
         get_attn_tp_context().init_context(config.q_lora_rank, is_dsa=case["family"] == "glm")
     return layer
@@ -204,6 +207,7 @@ def prepare(layer, case, positions, forward_batch):
 
 
 def invoke(layer, inputs, positions, forward_batch):
-    if "residual" not in inputs:
-        return layer(positions=positions, forward_batch=forward_batch, **inputs)
-    return layer(positions=positions, forward_batch=forward_batch, **inputs)[0]
+    output = layer(positions=positions, forward_batch=forward_batch, **inputs)
+    # DeepSeek V2 now returns (hidden_states, topk_indices). EAGLE3
+    # LlamaAttention returns the tensor directly.
+    return output[0] if isinstance(output, tuple) else output

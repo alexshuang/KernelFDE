@@ -9,11 +9,11 @@ description: 从模型算子 Excel 解析指定 rank 的负载，使用指定 SG
 
 ## 生成与检查
 
-先确定用户指定的项目和目标构建。以下示例在仓库根目录运行，按已核对的 DAS 0.5.18 提交读取源码，工作树内容保持不变。直接使用指定工作树时省略 `--sglang-ref`。无源码时可用 `--inspect` 仅检查 Excel。生成时需要 `--sglang-root` 或 `SGLANG_ROOT`。
+先确定用户指定的项目和目标构建。以下示例在仓库根目录运行，按本地 DAS 的指定提交读取源码，工作树内容保持不变。直接使用指定工作树时省略 `--sglang-ref`。无源码时可用 `--inspect` 仅检查 Excel。生成时需要 `--sglang-root` 或 `SGLANG_ROOT`。
 
 ```sh
-python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK_OR_DIR --sglang-root ../sglang-das --sglang-ref a031c979a4 --inspect
-python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK_OR_DIR --sglang-root ../sglang-das --sglang-ref a031c979a4 --capture-attention --output-dir output/attn_shapes_native
+python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK_OR_DIR --sglang-root ../sglang-das --sglang-ref f0de515110 --inspect
+python skills/sglang-bench-from-xlsx/scripts/generate_bench.py WORKBOOK_OR_DIR --sglang-root ../sglang-das --sglang-ref f0de515110 --capture-attention --output-dir output/attn_shapes_native
 python output/attn_shapes_native/verify_module.py
 ```
 
@@ -24,26 +24,32 @@ python output/attn_shapes_native/verify_module.py
 
 ## 从源码确认调用链
 
-目标环境为 SGLang DAS 0.5.18。专用后端按 `a031c979a4` 适配。记录目标机版本、实际导入目录、模型类和后端。切换版本先核对 `python/sglang/benchmark/one_batch.py`、`srt/models/registry.py`、ServerArgs、分配器、ForwardBatch 及对应的 attention backend。表头的后端只作为来源证据。
+生成时记录参考源码的提交、文件摘要、平台别名、原生类和 `forward` 所属类。在目标机上读取安装包或 `SGLANG_ROOT` 指定的源码。提交号、版本字符串、行号或摘要变化本身不阻止运行。根据实际接口确认层、残差交接、调用参数和后端能力。遇到未支持的接口说明缺少的能力。工作表中的后端只作为来源证据。
+
+在工作簿目录用 `"${PYTHON:-python3}" module_source.py decode_shape.json` 检查解释器、实际源码、模块接口和 DSA 声明。换表时使用对应 JSON。`compatible` 表示通过静态接口检查，设备端另查实际类、平台分支、调用和输入形状。对照 `result.json` 的 `runtime.native` 和采样的 `native_sha256`，保留生成来源与运行来源。
 
 省略参数时逐模块选择。普通注意力默认 `triton`，GLM-5.1 稀疏 MLA 和 NextN 使用 `dsa`，DeepSeek V4 Flash、Pro 及其 DSpark 使用 `dsv4`。显式指定 `triton`、`fa3`、`dsa` 或 `dsv4` 时保留用户选择，位置参数与 `--attention-backend` 等价。与原生层冲突时报告 `UNSUPPORTED` 和建议命令，继续运行其余兼容模块。选择必须早于进程分组、模型初始化和采样入口绑定。
 
-1. 从工作表和 `srt/models/` 确认原生类、层号、构造参数及 `forward`。由 `module_native.py` 选择适配器，`module_source.py` 静态核对源码。入口 `module_models/entry.py` 注册薄 wrapper，校验原生源文件摘要、类与方法后，直接调用项目里的实例。适配器只提供构造配置、输入与调用签名。禁止根据 Excel 算子序列重写投影、Attention、MoE 或整层计算。主干与草稿各自建组，兼容阶段复用实例并重建批次状态。
+1. 从工作表和 `srt/models/` 确认原生类、层号、构造参数及 `forward`。由 `module_native.py` 选择适配器，`module_source.py` 静态核对源码。入口 `module_models/entry.py` 注册薄 wrapper，检查原生类、调用签名与方法归属后，直接调用项目里的实例。适配器只提供构造配置、输入与调用签名。禁止根据 Excel 算子序列重写投影、Attention、MoE 或整层计算。主干与草稿各自建组，兼容阶段复用实例并重建批次状态。
 2. 从 `srt/speculative/` 判断投机算法、草稿步数、角色、接受长度和模式。主模型验证、草稿 decode、草稿 extend、DSpark 块分开统计。普通单层 EAGLE V2 的 `314` 在一次稳态轮执行两次草稿 decode，验证后的 extend 宽度为 4。只有源码和配置支持时才补充 Excel 未列出的 extend，用 `derived` 标明来源。DSpark 草稿和主验证都可能使用 TARGET_VERIFY。
-3. 从 `srt/layers/attention/triton_backend.py`、`flashattention_backend.py` 和设备接口追踪实际调用。核对调用方查找的 Python 符号、导入别名和签名，区分原生执行入口与直接启动 kernel 的 host 函数。普通 GQA 的 decode 和 extend、专用 verify、内部回退和 FA3 路径分别核对。MoE 等目标需要查实际量化、专家 runner 及入口。
+3. 从 `srt/layers/attention/triton_backend.py`、`flashattention_backend.py` 和设备接口追踪实际调用。核对调用方查找的 Python 符号、导入别名和签名，区分原生执行入口与目标调用链中离 kernel 最近的公开 host 函数。普通 GQA 的 decode 和 extend、专用 verify、内部回退和 FA3 路径分别核对。MoE 等目标需要查实际量化、专家 runner 及入口。
 4. 用可信的 `Prefill_Chunk` token 轴推导整块预算，支持 `Prefill_Remainder` 和 `Prefill_Remainer`。优先级为 `--prefill-chunk-tokens`、唯一可信整块、表中声明。尾块和同次调用的 decode 核对继承结果。页大小来自 `--page-size`、声明或明确的物理页轴，缺少证据时记录运行时值。逻辑窗口不等于页大小。
 5. Prefill 按模块、PP 段、rank 和输入布局分组。整块按表中不同的完整 KV 深度升序选最小、上中位和最大值，少于三个时去重。尾块和标成 Chunk 的短末片独立保留。稀疏窗口不能当作完整 KV 深度。每行只运行一个独立分块，优先匹配 Q 和 KV，必要时取前缀最接近输入中点的块，保留原始位置和历史。用 `--row` 指定未入选行。核对 `manifest.csv` 的 `cases`、`default_cases` 和 `workloads.csv` 的 `default_selected`。不要将单块计时当作全序列延迟。
 
 ## 专用后端
 
-- 对 GLM 稀疏 MLA 检查 `dsa_backend.py` 的 indexer、`topk_indices`、DSA FP8 缓存页和 Index-K。用 `module_models/glm_dsa.py` 配置 FlashMLA 的自动 prefill 和 KV decode 分支。跟踪实际调用的 Python 或扩展入口。NextN 的 decode 和 extend 使用各自的前向模式。
+- 对 GLM 和 NextN，生成时从目标版本的 `srt/arg_groups/fields/exec_.py` 或旧版 `srt/server_args.py` 分别读取 DSA 的两组可选值。每张表都用 `sh 脚本名.sh -h` 核对适用的选项和示例。只有两个列表均包含 `triton` 且原生分支支持时才用 `sh decode_shape.sh dsa triton,triton`，第二个参数始终按 Prefill、Decode 排列。也可分别传 `--dsa-prefill-backend` 和 `--dsa-decode-backend`。
+- 运行时的 `-h` 和显式子参数以目标机的声明为准。没有 SGLang 时用生成时的声明离线查看。目标机没有请求的子后端时明确报错，禁止静默切换。旧版 DAS 的 GLM 可能只支持 FlashMLA 等原生选项，不能从某个 Triton Prefill 文件推断存在 Triton Decode。
+- 未显式指定的 DSA 子参数在 `ServerArgs` 中省略。无参数、仅传 `dsa` 和仅传 `--attention-backend dsa` 的有效配置应一致。仅指定一项时只传该键。区分显式参数、SGLang 的解析结果和实际执行分支。对 HCU 和 FP8 KV，这批 GLM 两项均未指定时原生预期为 `flashmla_auto,flashmla_kv`。`triton` 限 ROCm/HIP，`triton_sparse_mla` 限 CUDA SM90+ 且每 rank 至多 32 个 Q 头。即使只测 Decode 也要检查整组参数。
+- 对照 `dsa_backend.py`、Indexer、TopK 和 Index-K。按实际分派核对 FP8 KV 的每行 576 或 656 字节、页长及投机模式。HIP Triton 的 EXTEND、TARGET_VERIFY 和 DRAFT_EXTEND_V2 可命中 `triton_sparse_mla_fwd`，后两种读取 Decode 配置。DECODE 使用 `triton_sparse_mla_decode_splitk`。以设备记录确认。
 - 对 V4 检查 `deepseek_v4_backend.py`、原生层和 `DSparkV4Stage`。保留 HC 入口、SWA 窗口、压缩比例 0/4/128、实际页映射和压缩状态。主验证及草稿全局宽度均为 γ+1，草稿实际输入为 γ。使用 `module_models/deepseek_v4.py` 和 `v4_cache.py`。
-- HCU 上用 `SGLANG_HACK_FLASHMLA_BACKEND=triton sh decode_shape.sh --profile` 切换 dsv4 内部的 FP8 MLA 入口。保留顶层 `dsv4`，仅在当前 runner 实例绑定 `_call_flash_mla_with_kvcache`，将原生参数传给 `nsa_triton_decode.triton_fp8_attention_fwd`。保留 FlashMLA 元数据依赖，检查原生 KV 页布局及每次 forward 的实际命中。以该函数为追踪起点，自动采集其下游实际启动 kernel 的 host 函数。未启用时保持原生分支，无需修改 SGLang 文件。
+- HCU 上用 `SGLANG_HACK_FLASHMLA_BACKEND=triton sh decode_shape.sh --profile` 切换 dsv4 内部的 FP8 MLA 入口。保留顶层 `dsv4`，仅在当前 runner 实例绑定 `_call_flash_mla_with_kvcache`，将原生参数传给 `nsa_triton_decode.triton_fp8_attention_fwd`。保留 FlashMLA 元数据依赖，检查原生 KV 页布局及每次 forward 的实际命中。以该函数为追踪起点，自动采集其下游实际启动 kernel 的 host 函数。仅为显式 HCU Triton 路径在未设置时将 `SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA` 设为 `0`。其余情况保持原生分支，无需修改 SGLang 文件。
 - 以 decode 的 `indexer_topk` 输入和单元格为依据。GLM 直接取索引前深度，V4 CSA 乘 4 推导完整深度。无独立索引的模块在同表证据唯一时共享该推导值。记录 `history_source` 和 `history_len`。首步推导深度含本次 query。prefill 依据分块位置保留完整历史。不要用选中 KV 数或窗口长度裁剪历史。
 
 ## 自动采集 Triton 启动函数
 
-- `--capture-attention` 限定在目标 Attention 的调用链内。用 `module_launch.py` 观察 `kernel[grid](...)` 的实际调用和直接 `.run(...)`，定位最近的 Python host 函数。跳过 JIT、FastJIT、Autotuner、Hcutuner、Heuristics 及调优试跑。只转调其他启动函数的外层不重复采集。非 Triton 路径保留原生采样入口，显式 `--dump-target` 仍按指定函数和策略执行。
+- `--capture-attention` 限定在目标 Attention 调用链内。用 `module_launch.py` 观察 `kernel[grid](...)` 和直接 `.run(...)`，跳过 JIT、FastJIT、Autotuner、Hcutuner、Heuristics 及调优试跑。按每次实际调用栈选择最近可导入的公开 host，越过原名以 `_` 开头的内部函数与局部闭包。公开入口本身也可被选中。若范围内找不到可绑定函数，报告原因，禁止向外追到模型或 runner。
+- 采样、profile 与回放共用归属规则。grouped 解码只采集一次 `decode_attention_fwd_grouped` 的入参，顺序记录 `_fwd_grouped_kernel_stage1`、`_fwd_kernel_stage2`。同一私有归约函数也可归属 `decode_attention_fwd_normal`。每次启动只计给最近的公开函数。非 Triton 路径保留原生采样入口，显式 `--dump-target` 仍按指定函数和策略执行。
 - 在真实 warmup 中发现调用点，独立 dump 前向中用 `tritonx.dump_inputs` 采集。每个用例按正式 decode 轮次 1、2、4、8 等采样，并在每个启动函数首次命中时补采一次。两种条件重叠只采一次。prefill 按输入签名采样。若首次发现时已错过函数入口，恢复当前步输入和 KV 状态后补采缺失项，计时与 profile 不重复。
 - 每份样本保存 host 入参，在 `captures.jsonl` 中记录有序的 `kernels`，保留重复启动。HCU 上需实测 FastJIT 和调优器的冷、热缓存路径。已确认 host 执行且样本有效时，证据不完整仍保留 PT，注明 `kernels_verified=false` 和原因。禁止按源码候选补写未观测的 kernel，或用回放成功推断启动列表完整。
 
