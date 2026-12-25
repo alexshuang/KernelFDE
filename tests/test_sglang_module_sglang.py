@@ -208,6 +208,16 @@ class AdapterTests(unittest.TestCase):
         runner.max_total_num_tokens = 12
         with self.assertRaisesRegex(MemoryError, "16 KV slots"):
             adapter._requests(bench, runner, [3, 4], [2, 1])
+        # One shared page plus one private page per request fits in 12 slots.
+        def extend_shared(last_loc, **kwargs):
+            self.assertEqual(last_loc, [7, 8])
+            return [12, 9]
+        allocator.alloc_extend = extend_shared
+        adapter._requests(bench, runner, [4, 5], [1, 1], shared=4)
+        self.assertEqual(pool.req_to_token.data[1][:6], [4, 5, 6, 7, 12, 0])
+        self.assertEqual(pool.req_to_token.data[2][:6], [4, 5, 6, 7, 8, 9])
+        with self.assertRaisesRegex(ValueError, "shared KV prefix"):
+            adapter._requests(bench, runner, [4, 5], [1, 1], shared=3)
 
     def test_mla_config_patch_is_local_to_external_architecture(self):
         class Config:

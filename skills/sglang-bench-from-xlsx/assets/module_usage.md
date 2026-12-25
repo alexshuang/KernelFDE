@@ -1,5 +1,32 @@
 # 在单卡上运行 SGLang 原生模块
 
+## 多场景模型规格表
+
+旧格式仍按工作表命名脚本，原有选择规则不变。多场景表的四个子目录是 `ds_channel_fp8`、`ds_mxfp4`、`glm_5_3` 和 `hy4`。每个目录都有独立的 `prefill_shape.sh` 和 `decode_shape.sh`。请复制包括 JSON 和 Python 依赖在内的整个目录。WeLM 不在本次范围内。
+
+以下示例在 `glm_5_3` 目录中运行。筛选参数可以和后端、`--module`、`--phase`、`--row`、`--no-profile`、`--no-dump` 组合使用。
+
+```sh
+bash decode_shape.sh -h
+bash decode_shape.sh --dry-run
+bash decode_shape.sh --all-cases --dry-run
+bash decode_shape.sh --input-len 16384 --bs 8 --phase target_verify --check
+bash decode_shape.sh --input-len 16384 --bs 8 --phase target_verify
+bash prefill_shape.sh --input-len 16384 --q-tokens 2688
+# 仅适用于本机 SGLang 支持这两个 Triton 子后端的 GLM
+bash decode_shape.sh dsa triton,triton --input-len 112640 --bs 4
+```
+
+不加参数时，按输入长度、模块和阶段选最小、上中位、最大三档。Prefill 按每卡总查询行数选档，Decode 按每卡 BS 选档。少于三档保留全部。相同档位的不同前缀或层类型各有一条记录。`--all-cases` 保留筛选范围内的所有档位。明确指定档位时可以选到默认未运行的用例。输入长度单位为 token，16K 为 16384，110K 为 112640。GLM 的 110K 只有 BS 4、8、12。不要用整机 BS 或聚合 chunk 大小作为单卡入参。
+
+GLM 的 P 与 P′ 走主模型和 NextN 的预填充，V、D、E 分别是验证、草稿单步和回填。每卡 BS 8 时三者分别有 48、8、48 行。D 在一轮内有四个单步。DeepSeek DSpark 的 D 为五个草稿位置，BS 8 时有 40 行。DeepSeek 的 C1、C2 使用各自实际的压缩池与索引。HY4 的原生层依赖支持 sink 的 DSA 实现，不宜强制 Triton。DFly 缺少对应的原生草稿层，单独跳过。
+
+单卡使用 BF16 dummy 权重、模拟的输入和历史 KV。两个 DeepSeek 变体分别解析各自的量化、投影与场景，结果不代表真实 FP8 或 MXFP4 专家性能。GLM 和 HY4 按表内页对齐的共享命中量构造请求映射。页地址、真实 token 值、EP 分发、CP8 ZigZag 和 offload 行为不能从原表逐项还原。HY4 表来自 vLLM 的 H200 环境。参考 DAS 构建 `f0de515110` 仅允许 HCU 同时开启 HY4 learnable sink 与 FP8 KV。运行机若拒绝该组合，报告 `UNSUPPORTED`，保持表中的 FP8 要求。
+
+按 `workloads.csv` 的 `case_id` 关联每次执行的 `forwards.jsonl`、`captures.jsonl` 和 CSV。核对 `observed.worksheet` 的来源单元格和实际 Q，再看各后端的输入与转换。脚本及静态接口检查通过后，仍须在设备上验证原生前向、profile、采集和回放。未产生 PT 时请先检查已选后端、实际调用和 `capture` 状态。
+
+## 通用运行环境
+
 将整个生成目录复制到安装了接口兼容的 SGLang DAS 的 Linux 机器。运行时使用一张可见的 HIP 或 CUDA 设备，加载 dummy 权重，无需下载完整 checkpoint。采样还需要 TritonX。脚本从目标机的项目或安装包导入原生模块，逐项核对源码、类名和 `forward`。生成时的来源见 `workloads.csv`，实际加载的文件、版本和摘要见 `result.json` 的 `runtime.native`。只复制工作簿子目录也可以运行，独立验收需要保留根目录的清单和验证器。
 
 ```sh

@@ -37,7 +37,11 @@ def check_interface(script, cfg, cmd):
     if (script.name not in help_text or "--worker" in help_text
             or script.with_suffix(".json").name in help_text or run("--help") != help_text):
         raise ValueError(f"incorrect launcher help: {script}")
-    glm = any(c["family"] == "glm" for c in cfg["cases"])
+    glm = any(c["family"] in ("glm", "hy4") for c in cfg["cases"])
+    if cfg.get("format") == "sizes":
+        for flag in ("--all-cases", "--input-len", "--bs" if cfg["stage"] == "decode" else "--q-tokens"):
+            if flag not in help_text:
+                raise ValueError(f"missing size selector {flag} in {script}")
     for flag in ("--dsa-prefill-backend", "--dsa-decode-backend"):
         if (flag in help_text) != glm:
             raise ValueError(f"incorrect visibility for {flag} in {script}")
@@ -71,7 +75,7 @@ def check_host(folder, item, shell):
         raise ValueError(f"invalid POSIX script: {script}")
     if shell:
         subprocess.run([shell, "-n", script.name], cwd=script.parent, check=True)
-    defaults = {"glm": "dsa", "v4": "dsv4"}
+    defaults = {"glm": "dsa", "v4": "dsv4", "hy4": "dsa"}
     cases = cfg["cases"]
     scheduled = [c for c in cases if c.get("default_selected", True)]
     if (len(cases) != int(item["cases"]) or len(scheduled) != int(item.get("default_cases", item["cases"]))
@@ -81,7 +85,9 @@ def check_host(folder, item, shell):
     check_interface(script, cfg, launcher)
     checks = [(backend, []) for backend in (None, "triton", "fa3", "dsa", "dsv4")]
     # Also exercise every source slice omitted from the default profile.
-    if len(scheduled) < len(cases):
+    if cfg.get("format") == "sizes":
+        checks.append((None, ["--all-cases"]))
+    elif len(scheduled) < len(cases):
         checks.append((None, ["--one-chunk"]))
     for requested, options in checks:
         expected = cases if options else scheduled
@@ -251,6 +257,16 @@ def verify_run(run, script, args, baseline):
             reasons = [s["kernel_verification_reason"] for s in hosts if not s["kernels_verified"]]
             r["kernel_verification_reason"] = " | ".join(dict.fromkeys(reasons))
         measured = [s for s in forwards if s["id"] == cid and s["measure"]]
+        if plans[cid].get("format") == "sizes":
+            c = plans[cid]
+            for step in measured:
+                witness = step["observed"].get("worksheet", {})
+                if (witness.get("role") != c["phase"] or witness.get("stage") != c["source_stage"]
+                        or witness.get("cell") != c["shape_cell"] or witness.get("logical_layer") != c["logical_layer"]
+                        or witness.get("q_tokens") != c["q_tokens"] or witness.get("q_shape") != c["logical_shapes"][0]
+                        or sum(step["query_lens"]) != c["q_tokens"]
+                        or witness.get("q_at_module") != step["observed"]["attention"][0]):
+                    raise ValueError(f"inconsistent worksheet and native attention evidence: {cid}")
         if backend == "dsa" and "dsa_options" in result:
             options = result["dsa_options"]
             if (r["runtime"].get("dsa_options") != options
@@ -468,6 +484,8 @@ def main():
     run_meta = read(args.run / "result.json") if args.run else None
     for item in sheets:
         if run_meta and any(item[k] != run_meta[k] for k in ("workbook", "sheet")):
+            continue
+        if run_meta and "stage" in item and run_meta.get("stage", item["stage"]) != item["stage"]:
             continue
         cfg, script = check_host(directory, item, shell)
         for case in cfg["cases"]:

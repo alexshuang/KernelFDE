@@ -1,11 +1,18 @@
 ---
 name: sglang-bench-from-xlsx
-description: 从模型算子 Excel 解析指定 rank 的负载，使用指定 SGLang 项目中的原生模块，按工作表生成单卡 benchmark 脚本。支持 Triton、FA3、DSA、dsv4、投机解码阶段、分块、kernel trace、按需 TritonX 输入采集与独立回放。
+description: 从逐算子 Excel 或多场景模型规格表解析指定 rank 的负载，使用指定 SGLang 项目中的原生模块生成单卡 benchmark 脚本。支持 Triton、FA3、DSA、dsv4、投机解码阶段、分块、kernel trace、按需 TritonX 输入采集与独立回放。
 ---
 
 # 从 Excel 复现单卡模块负载
 
 用 Python 标准库在 HOST 解析文件或目录。只将工作簿作为数据源。先定位指定算子所在的完整模块，按目标 SGLang 版本核对模型、角色、真实入口和物理布局，再生成逐表脚本。运行时使用 SGLang `benchmark.one_batch` 的模型加载和 profiling 接口，在一张可见卡上以 dummy 权重执行所选模块。不要下载原模型或启动多卡调度器。
+
+## 判断输入格式
+
+- **旧格式**。含 `stage/module/op_name/input_shapes/input_dtypes` 的逐算子工作簿沿用原有读取、阶段推导、分组及选块流程。一张表一个入口。不要对旧表启用新格式的 BS 或查询行数选档。
+- **多场景模型表**。按表名、部署说明和算子表头识别 `ds-channel-fp8 size`、`ds-mxfp4 size`、`GLM-5.3 size`、`hy4 size`。本次排除 WeLM。每个模型变体独立生成 `prefill_shape.sh` 和 `decode_shape.sh`。在 `--inspect` 的 `source_rows` 查原始行和列，在 `cases` 查推导后的单卡输入、分支、来源和差异。新格式当前以 Attention 为目标，GEMM、MQA、MoE 和缓存分区辅助核对模块配置。
+- 用 `module_sizes.py` 和 `sizes_*.py` 分别处理工作表和模型语义。支持新模型前要先核对其原生层和布局，不能只靠名称猜测。主模型与草稿、重算与复用索引要分开。GLM 草稿单步 D 是每请求一行，DSpark D 是每请求五行，HY4 的 DFly 无匹配实现时保留为 `UNSUPPORTED`。
+- 新表按输入长度、模块和阶段在真实档位中取最小、上中位和最大。Prefill 的档位为单卡查询行数，Decode 为每卡请求数。保留同档不同前缀的用例。`--all-cases` 展开全部，`--input-len`、`--bs` 和 `--q-tokens` 可定位非默认用例。先核对 `--dry-run` 和 `workloads.csv`，再上设备运行。
 
 ## 生成与检查
 
@@ -19,7 +26,7 @@ python output/attn_shapes_native/verify_module.py
 
 - 默认匹配 MHA、MLA 和稀疏 Attention。仅做 benchmark 时省略采集选项，无需 TritonX。支持重复 `--op-type` 选择其他 op 名或类型。额外采样点用可重复的 `--dump-target '阶段[@后端]=模块:函数[,power_of_2]'`。先核对原生模块实际执行该入口，再配置目标。当前适配器需要模块内有可定位的 Attention 边界。
 - `--inspect` 只输出 JSON。保留表头证据、算子行、输入输出 shape、dtype、单元格、模块边界和推导差异。核对 `unsupported_reason` 和 `differences`。缺乏模型适配时补充代码并测试，不能用同形状的其他模型冒充。
-- 文件输入直接写入输出目录。目录输入按工作簿名建立子目录，忽略 Excel 临时文件。每张工作表一个 POSIX shell 脚本和同名 JSON。交付整个生成目录，附上 `manifest.csv`、`workloads.csv`、`validation.csv` 和运行说明。脚本依赖同目录的共用 Python 文件和 `module_models/`。
+- 文件输入直接写入输出目录。目录输入按工作簿名建立子目录，忽略 Excel 临时文件。新表另按模型变体分目录。每个入口包含 POSIX shell 脚本和同名 JSON。交付整个生成目录，附上 `manifest.csv`、`workloads.csv`、`validation.csv` 和运行说明。脚本依赖同目录的共用 Python 文件和 `module_models/`。
 - 选择原始 rank 用 `--rank`，默认 0。TP、DP、EP、CP、PP 用于解释每卡形状。避免重复切分已分片的头数、token 和 batch。PP 分段保留所属层和 rank 的差异。物理设备单独通过可见设备环境变量选择。
 
 ## 从源码确认调用链

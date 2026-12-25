@@ -35,6 +35,9 @@ def attention_targets(backend, phase, family=None, case=None):
             })
 
     if backend == "dsa":
+        if family == "hy4":
+            from module_models import hy4
+            return hy4.attention_targets(phase, case)
         from module_models import glm_dsa
         return glm_dsa.attention_targets(phase, case)
     if backend == "dsv4":
@@ -242,6 +245,11 @@ class Capture:
                       "backend", "requested_backend", "backend_reason"):
             if field in case:
                 call[field] = case[field]
+        if case.get("format") == "sizes":
+            for field in ("variant", "logical_layer", "input_len", "batch", "q_tokens",
+                          "shape_cell", "dtype_cell", "index_strategy", "history_len"):
+                if field in case:
+                    call[field] = case[field]
         if "native" in case:
             call["native_class"] = case["native"]["class_name"]
             call["native_sha256"] = case.get("runtime_native_sha256", case["native"]["source"]["sha256"])

@@ -27,7 +27,9 @@ def _parser(config, cfg):
         examples.extend([f"  SGLANG_HACK_FLASHMLA_BACKEND=triton bash {prog}",
                          "DSV4 uses native defaults unless overridden via the HCU environment."])
     choices = cfg.get("dsa_choices", {})
-    if choices:
+    if cfg.get("family") == "hy4":
+        examples.append("HYV4 uses FlashMLA DSA. The reference DAS build supports FP8 sinks on HCU only.")
+    elif choices:
         examples.append("DSA choices from " + cfg.get("dsa_choice_source", "the generated worksheet"))
         if all("triton" in choices[k] for k in DSA_FIELDS):
             examples.extend([f"  bash {prog} dsa triton,triton",
@@ -70,10 +72,20 @@ def _parser(config, cfg):
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--repeat", type=int, default=5, help="timed forwards per workload (default: 5)")
     decode = cfg["stage"] == "decode"
+    sizes = cfg.get("format") == "sizes"
+    if sizes:
+        p.add_argument("--all-cases", action="store_true",
+                       help="run all matching sizes instead of the smallest, upper median and largest")
+        p.add_argument("--input-len", type=int, choices=sorted({c["input_len"] for c in cfg["cases"]}),
+                       help="prompt length in tokens (1K = 1024)")
+        if decode:
+            p.add_argument("--bs", type=int, help="select an actual per-device batch size")
+        else:
+            p.add_argument("--q-tokens", type=int, help="select the total per-device query rows")
     p.add_argument("--rounds", type=int, default=1,
                    help="decode rounds starting at the Excel context" if decode else argparse.SUPPRESS)
     p.add_argument("--one-chunk", action="store_true",
-                   help=argparse.SUPPRESS if decode else "first chunk of every source row, including all slices")
+                   help=argparse.SUPPRESS if decode or sizes else "first chunk of every source row, including all slices")
     p.add_argument("--page-size", type=int, default=os.environ.get("PAGE_SIZE"))
     p.add_argument("--no-dump", action="store_true")
     # Login nodes may use a pre-3.9 argparse for help and offline planning.
@@ -159,6 +171,8 @@ def parse(argv):
     if args.row is not None and args.row <= 0:
         p.error("--row must be positive")
     root = args.config.resolve().parent
+    if cfg.get("format") == "sizes" and args.one_chunk:
+        p.error("each case already represents one block. Select --q-tokens or --all-cases")
     if args.one_chunk and cfg["stage"] != "prefill":
         p.error("--one-chunk applies to prefill")
     if args.profile and args.profile_stage not in ("all", cfg["stage"]):

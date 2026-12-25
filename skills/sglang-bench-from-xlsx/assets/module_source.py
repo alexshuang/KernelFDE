@@ -233,6 +233,8 @@ def _forward_inputs(source, actual):
             inputs.update(("input_ids", "input_ids_global"))
         if name == "DeepseekV2DecoderLayer":
             inputs.add("zero_allocator")
+        if name == "HYV4DecoderLayer":
+            inputs.update(("zero_allocator", "prev_topk_indices"))
         if name == "HYV3DecoderLayer" or (name in BATCH_RESIDUAL and not actual.get("layer_stack")):
             inputs.add("residual")
     elif name in BATCH_RESIDUAL and actual.get("layer_stack"):

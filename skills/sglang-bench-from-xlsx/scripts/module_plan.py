@@ -4,6 +4,7 @@ import itertools
 import re
 
 from module_workbook import block_kind, has_rank, is_attention, read_scenarios
+from module_sizes import plan_sizes
 from read_workbook import WorkbookError
 
 
@@ -345,6 +346,11 @@ def plan_workbook(path, rank=0, chunk_tokens=None, op_types=None):
     if isinstance(op_types, str):
         op_types = [op_types]
     names = None if not op_types else {s.casefold() for s in op_types}
+    # Probe independently of the public operator-table reader. It is also
+    # used by standalone-triton-op and must keep its legacy return format.
+    sizes = plan_sizes(path, rank, chunk_tokens, names)
+    if sizes is not None:
+        return sizes
     configs = read_scenarios(path, chunk_tokens)
     for sheet in configs:
         if rank >= sheet["world_size"]:

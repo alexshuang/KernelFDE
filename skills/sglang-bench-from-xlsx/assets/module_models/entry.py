@@ -109,7 +109,12 @@ class XlsxModuleForCausalLM(nn.Module):
         try:
             hidden = self.adapter.invoke(self.layer, inputs, positions, forward_batch)
             if self.final_read is not None:
-                return batch.read_output(hidden, forward_batch, self.final_read, None)
+                result = batch.read_output(hidden, forward_batch, self.final_read, None)
+                if (self.config.workload.get("format") == "sizes"
+                        and getattr(self.layer, "hc_pre_from_prev_sublayer", False)
+                        and hasattr(result, "materialized")):
+                    return result.materialized(self.layer.hc_cfg).residual
+                return result
             return batch.fold(hidden, forward_batch)
         finally:
             batch.clear(forward_batch)
