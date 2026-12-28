@@ -39,7 +39,7 @@ def layer_spec(case):
     dense = axis("vit_mlp_fc1") if vision else axis("mlp_down_proj", dim=-2)
     rope = feature("q_rope", feature("eagle3_q_rope", 0 if vision else min(64, dim)))
     q_rank = axis("wq_a", axis("fused_qkv_a_proj", dim) - dim)
-    return dict(
+    spec = dict(
         vision=vision, eagle=eagle, mla=mla, hc=hc, rope=min(dim, rope),
         gated="attn_gate_sigmoid" in ops, normalize=bool({"q_norm", "qk_norm"} & ops.keys()),
         q_rank=q_rank or (1024 if hc else 1536), nonrope=axis("q_nope_bmm", 128, -2),
@@ -50,6 +50,11 @@ def layer_spec(case):
         input_width=feature("eagle3_qkv_proj", hidden),
         output_width=axis("eagle3_o_proj", hidden), tokens_per_head=heads * value,
     )
+    if case.get("format") == "sizes":
+        # The projection tables provide named dimensions, not old-style
+        # operator rows. Never manufacture weight tensors to infer these.
+        spec.update(case.get("spec_overrides", {}))
+    return spec
 
 
 def estimate(case):
@@ -61,6 +66,8 @@ def estimate(case):
     capacity = max(case["max_context"], case["max_tokens"] + case["max_requests"] * (page - 1),
                    2 * case["max_requests"])
     capacity = ((capacity + page - 1) // page + 1) * page
+    if case.get("physical_tokens"):
+        capacity = case["physical_tokens"] + page
     elements = 3 * h * (d["experts"] * d["intermediate"] + d["shared"] + d["dense"])
     elements += d["embedding"] * h + int(d["mtp"]) * 2 * h * h + h * d["experts"]
     elements += case.get("native", {}).get("extra_weight_elements", 0)
@@ -80,6 +87,9 @@ def estimate(case):
         kv_bytes = cache_bytes(case, capacity)
     elif case["family"] == "glm":
         from module_models.glm_dsa import cache_bytes
+        kv_bytes = cache_bytes(case, capacity)
+    elif case["family"] == "hy4":
+        from module_models.hy4 import cache_bytes
         kv_bytes = cache_bytes(case, capacity)
     work = case["max_queries"] * (heads * dim * 4 + h * max(8, d["top_k"] * 2)) * 2
     return {"weights": elements * 2, "cache": kv_bytes, "activations_workspace_estimate": work,

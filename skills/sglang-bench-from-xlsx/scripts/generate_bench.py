@@ -62,7 +62,7 @@ def compile_book(path, args, tree):
     from module_models.glm_dsa import dsa_choices
     from module_plan import plan_workbook
     from module_native import bind
-    from module_schedule import prefill_selection
+    from module_schedule import prefill_selection, size_selection
 
     sheets = plan_workbook(path, rank=args.rank, chunk_tokens=args.prefill_chunk_tokens,
                            op_types=args.op_type)
@@ -71,28 +71,29 @@ def compile_book(path, args, tree):
     # backend selection. Sheet-local g1 identifiers restart on every sheet.
     public_groups = {}
     for sheet in sheets:
-        stem = filename_stem(sheet["sheet"])
-        if stem in names:
+        variant = sheet.get("variant", "")
+        stem = sheet["stage"] + "_shape" if variant else filename_stem(sheet["sheet"])
+        if (variant, stem) in names:
             raise ValueError(f"{path.name}: colliding worksheet stems: {stem}")
-        names.add(stem)
+        names.add((variant, stem))
         targets = [t for t in args.dump_target if t["stage"] == sheet["stage"]]
         sheet.update(schema=2, stem=stem, workbook=path.name, seed=args.seed,
-                     directory_package=args.workbook.is_dir(),
+                     directory_package=args.workbook.is_dir() or bool(variant),
                      capture_attention=args.capture_attention, dump_targets=targets)
         cases = sheet["cases"]
-        if tree is not None and any(c["family"] == "glm" for c in cases):
+        if tree is not None and any(c["family"] in ("glm", "hy4") for c in cases):
             sheet["dsa_choices"] = dsa_choices(tree)
         if len({c["id"] for c in cases}) != len(cases):
             raise ValueError(f"{path.name}/{stem}: duplicate case ID")
         for c in cases:
-            c["public_group"] = public_groups.setdefault((stem, c["group"]), len(public_groups))
+            c["public_group"] = public_groups.setdefault((variant, stem, c["group"]), len(public_groups))
             if args.page_size is not None:
                 c.update(page_size=args.page_size, page_size_source="override")
             c["source"] = f"{path.name}/{sheet['sheet']}"
             c["script_stem"] = stem
             bind(c, tree)
-        if sheet["stage"] == "prefill":
-            chosen = prefill_selection(cases)
+        if variant or sheet["stage"] == "prefill":
+            chosen = size_selection(cases) if variant else prefill_selection(cases)
             for c in cases:
                 c["default_selected"] = c["id"] in chosen
     return sheets
@@ -135,10 +136,13 @@ def main(argv=None):
             return 0
         if len({p.stem.casefold() for p in files}) != len(files):
             raise ValueError("workbook directory names collide")
+        extra = []
         for file, sheets in books:
-            folder = dest / file.stem if source.is_dir() else dest
-            emit(folder, sheets)
+            package = dest / file.stem if source.is_dir() else dest
+            for variant in dict.fromkeys(s.get("variant", "") for s in sheets):
+                emit(package / variant, [s for s in sheets if s.get("variant", "") == variant])
             for s in sheets:
+                folder = package / s.get("variant", "")
                 base = dict(workbook=file.name, sheet=s["sheet"], stage=s["stage"],
                             script=(folder / (s["stem"] + ".sh")).relative_to(dest).as_posix())
                 manifest.append(dict(base, cases=len(s["cases"]),
@@ -159,13 +163,18 @@ def main(argv=None):
                                           targets=" ".join(map(str, c["targets"])), group=c["group"],
                                           public_group=c["public_group"],
                                           reason=c.get("unsupported_reason") or ""))
+                    if s.get("format") == "sizes":
+                        extra = ["variant", "source_stage", "logical_layer", "input_len", "batch",
+                                 "q_tokens", "history_len", "shape_cell", "dtype_cell",
+                                 "logical_shapes", "logical_dtypes", "index_strategy"]
+                        workloads[-1].update({k: c.get(k, "") for k in extra})
         fields = ["workbook", "sheet", "stage", "script"]
         write_csv(dest / "manifest.csv", manifest, fields + ["cases", "default_cases", "sources", "unsupported"])
         write_csv(dest / "workloads.csv", workloads, fields + [
             "case_id", "module", "phase", "rank", "row", "derived", "targets", "group", "public_group",
             "default_selected",
             "native_class", "path", "revision", "sha256", "default_backend", "backend_reason",
-            "backend_sha256", "reason"])
+            "backend_sha256", "reason"] + extra)
         shutil.copyfile(ASSETS / "module_usage.md", dest / "README.md")
         shutil.copyfile(Path(__file__).with_name("verify_module.py"), dest / "verify_module.py")
     except (OSError, ValueError, WorkbookError) as exc:

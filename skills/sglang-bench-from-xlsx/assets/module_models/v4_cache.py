@@ -29,6 +29,13 @@ def cache_bytes(case, capacity):
     size += rows * (case["max_context"] + 256) * 4 + capacity * 8
     if ratio:
         size += pages * page_bytes(256 // ratio)
+    if ratio in (1, 2):
+        # Logical compression slots each own one packed FP4 key and four
+        # UE8M0 scales. The allocator reserves an extra physical index page.
+        size += (capacity // ratio + 128) * (64 + 4)
+        if ratio == 2:
+            ring = 1 << (case["draft_tokens"] + 2).bit_length() if spec else 2
+            size += (rows * ring + 1) * 2 * 512 * 4
     if ratio == 4:
         size += pages * 64 * (128 + 4)
         size += (2 * swa_pages + 1) * (16 if spec else 8) * (512 + 128) * 4 * 4
@@ -46,7 +53,16 @@ def _buffers(pool):
         return
     yield ("compressed", pool.get_extra_key_buffer(0), pool.get_extra_key_page_size(0), 512,
            pool.set_extra_key_buffer_fused)
-    if ratio == 4:
+    if ratio in (1, 2):
+        # The native index pool can have smaller pages than compressed KV.
+        # A single FP4 store writes both tensors on split-layout ROCm builds.
+        page = pool.get_index_k_page_size(ratio)
+        if pool.low_ratio_index_k_is_split(0):
+            yield "index_payload", pool.get_index_k_fp4_payload_buffer(0), page, 128, pool.set_index_k_fp4
+            yield "index_scale", pool.get_index_k_fp4_scale_buffer(0), page, 128, None
+        else:
+            yield "index", pool.get_index_k_with_scale_buffer(0), page, 128, pool.set_index_k_fp4
+    elif ratio == 4:
         index = pool.c4_indexer_kv_pool
         if index.use_int8_index_k_cache:
             writer = pool.set_index_k_int8_buffer
@@ -59,7 +75,7 @@ def _buffers(pool):
 
 def _states(pool):
     ratio = pool.compression_ratios[0]
-    if ratio:
+    if ratio in (2, 4, 128):
         yield "compressor", pool.get_attention_compress_states(0)
     if ratio == 4:
         yield "indexer_compressor", pool.get_indexer_compress_states(0)
@@ -78,11 +94,15 @@ def init_cache(torch, runner, case):
 
     for name, buf, page, dim, writer in _buffers(pool):
         record(name, buf, page)
-        if buf.ndim != 2 or page <= 0:
+        if page <= 0 or (buf.ndim != 2 and name not in ("index_payload", "index_scale")):
             raise NotImplementedError(f"unknown dsv4 {name} layout: {tuple(buf.shape)}")
+        if writer is None:
+            continue
         # Every native setter receives locations in its own token space.
         # Writing arbitrary bytes would leave NaN FP8 values and invalid scales.
-        for start in range(page, buf.shape[0] * page, 8192):
+        ratio = pool.compression_ratios[0]
+        first = pool.page_size // ratio if name.startswith("index") and ratio in (1, 2) else page
+        for start in range(first, buf.shape[0] * page, 8192):
             end = min(buf.shape[0] * page, start + 8192)
             indices = torch.arange(start, end, device=buf.device, dtype=torch.int64)
             values = torch.randn((end - start, dim), device=buf.device, dtype=torch.bfloat16)
@@ -156,8 +176,15 @@ def snapshot(torch, runner, batch):
         saved.append((data, indices, data.index_select(0, indices)))
 
     for name, buf, page, _, _ in _buffers(pool):
-        # Compressed and indexer pages are matched 1:1 with full logical pages.
-        save(buf, torch.unique(swa // page) if name == "swa" else full_pages)
+        if name == "swa":
+            indices = torch.unique(swa // page)
+        elif name.startswith("index") and pool.compression_ratios[0] in (1, 2):
+            # C1/C2 use a separate index page size. Translate touched slots,
+            # not page numbers, across the two page geometries.
+            indices = torch.unique(locations // pool.compression_ratios[0] // page)
+        else:
+            indices = full_pages
+        save(buf, indices)
     for _, state in _states(pool):
         # Save whole rings: a C4 overlap and a C128 verify window can update
         # more than the final token's own position.

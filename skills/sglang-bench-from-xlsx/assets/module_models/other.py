@@ -44,6 +44,9 @@ def _configure(case, native):
         source_layer_id = (previous.get("layer_count") or 1) if previous.get("module") in _DENSE else 1
     native.update(params=conf, layer_id=0, source_layer_id=source_layer_id,
                   input_width=hidden, assumptions=notes)
+    if case.get("variant") == "glm_5_3":
+        glm_dsa.configure_sizes(case, native, spec)
+        return
     if module == "eagle3_mha" and case["family"] == "kimi":
         # The Kimi table specifies a concatenated MHA draft. The distinct
         # kimi_k25_eagle3.Eagle3MLADecoderLayer uses latent KV instead.
@@ -203,6 +206,8 @@ def prepare(layer, case, positions, forward_batch):
             raise NotImplementedError("native MLA wrapper requires matching dummy projection dtype")
         inputs["zero_allocator"] = BumpAllocator(buffer_size=4 if forward_batch.can_run_tbo else 2,
                                                 dtype=torch.float32, device=positions.device)
+        if case.get("variant") == "glm_5_3" and case["index_strategy"] == "reuse":
+            inputs["prev_topk_indices"] = glm_dsa.carried_indices(case, forward_batch)
     return inputs
 
 

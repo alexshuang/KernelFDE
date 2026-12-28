@@ -24,6 +24,9 @@ BACKENDS = {"triton": "TritonAttnBackend", "fa3": "FlashAttentionBackend",
 
 
 def _special(case):
+    if case["family"] == "hy4":
+        from module_models import hy4
+        return hy4
     if case["family"] == "glm":
         from module_models import glm_dsa
         return glm_dsa
@@ -56,7 +59,7 @@ def _config(case):
                    qk_rope_head_dim=case["head_dim"] - case["v_dim"])
     if case["family"] == "v4":
         return _special(case).configure(case, cfg)
-    if case["family"] == "glm":
+    if case["family"] in ("glm", "hy4"):
         cfg.update(_special(case).model_config(case))
     return cfg
 
@@ -67,13 +70,15 @@ def _token_budget(case, page):
     if page < 1 or min(n, case["max_tokens"], case["max_context"]) < 1:
         raise ValueError("invalid pool capacity")
     total = max(2 * n, case["max_tokens"] + n * (page - 1), case["max_context"])
+    if case.get("physical_tokens"):
+        total = max(2 * n, case["physical_tokens"], case["max_context"])
     return ((total + page - 1) // page) * page
 
 
 def _server_options(case, backend, seed, path):
     if backend not in BACKENDS:
         raise ValueError(f"unsupported backend: {backend}")
-    if backend in ("dsa", "dsv4") or case["family"] in ("glm", "v4"):
+    if backend in ("dsa", "dsv4") or case["family"] in ("glm", "v4", "hy4"):
         from module_native import resolve_backend
         _, _, problem = resolve_backend(case, backend)
         if problem:
@@ -145,7 +150,7 @@ def _loading(bench, case):
         config.scaling = (config.qk_nope_head_dim + config.qk_rope_head_dim) ** -0.5
 
     try:
-        if _mla(case) and case["family"] != "glm":
+        if _mla(case) and case["family"] not in ("glm", "hy4"):
             bench.ModelConfig._derive_model_shapes = derive_module
         # Both supported versions call this unconditionally after loading.
         bench.get_tokenizer = lambda *a, **kw: None
@@ -157,8 +162,18 @@ def _loading(bench, case):
 
 def _resolve_args(bench, options, case):
     """Keep the input record pristine, including absent DSA overrides."""
-    args = bench.ServerArgs(**options)
-    args.resolve_once()
+    try:
+        args = bench.ServerArgs(**options)
+        args.resolve_once()
+    except ValueError as exc:
+        # DAS builds differ on which platforms support FP8 with learnable
+        # sinks. Preserve the requested cache and let the active resolver decide.
+        if (case.get("family") == "hy4" and options.get("kv_cache_dtype") == "fp8_e4m3"
+                and "sink" in str(exc).lower() and "kv" in str(exc).lower()):
+            raise NotImplementedError(
+                f"Installed DAS rejects HY4 sinks with FP8 KV on this device. "
+                f"Use a compatible HCU build. Original error: {exc}") from exc
+        raise
     if hasattr(bench, "resolving_view"):
         # f0de515110 keeps declarations in a separate overlay. In particular
         # args.page_size can remain None after a successful resolve_once.
@@ -228,7 +243,7 @@ def _initialize(bench, options, case):
         raise RuntimeError(f"unexpected registration for {ARCH}")
     special = _special(case)
     registration = nullcontext()
-    if case["family"] == "glm":
+    if case["family"] in ("glm", "hy4"):
         registration = special.registration(case, ModelRegistry, EntryClass)
     elif case["family"] == "v4":
         registration = special.loading(bench, case, EntryClass)
@@ -313,7 +328,7 @@ def _layout(case, step):
     return prefix, query, positions, total, seq
 
 
-def _requests(bench, runner, prefix, query):
+def _requests(bench, runner, prefix, query, shared=0):
     """Reserve history pages, then let the SGLang allocator extend partial pages."""
     from array import array
 
@@ -321,7 +336,9 @@ def _requests(bench, runner, prefix, query):
     pool, allocator = runner.req_to_token_pool, runner.token_to_kv_pool_allocator
     page = runner.page_size
     lengths = [p + q for p, q in zip(prefix, query)]
-    required = sum((n + page - 1) // page * page for n in lengths)
+    if shared < 0 or shared > min(prefix) or shared % page:
+        raise ValueError("invalid shared KV prefix")
+    required = shared + sum((n - shared + page - 1) // page * page for n in lengths)
     if max(lengths) > pool.req_to_token.shape[1]:
         raise ValueError("requested context exceeds the actual SGLang request table")
     if required > runner.max_total_num_tokens or len(prefix) > pool.size:
@@ -344,16 +361,20 @@ def _requests(bench, runner, prefix, query):
     if rows is None:
         raise torch.cuda.OutOfMemoryError("request pool exhausted")
 
-    reserved = [(p + page - 1) // page * page for p in prefix]
-    prefix_slots = allocator.alloc(sum(reserved)) if any(prefix) else None
+    reserved = [(p - shared + page - 1) // page * page for p in prefix]
+    prefix_slots = allocator.alloc(shared + sum(reserved)) if any(prefix) else None
     if any(prefix) and prefix_slots is None:
         raise torch.cuda.OutOfMemoryError("KV prefix allocation failed")
     last = torch.full((len(rows),), -1, dtype=torch.int64, device=device)
-    start = 0
+    start = shared
     for i, (row, length, capacity) in enumerate(zip(rows, prefix, reserved)):
-        if length:
-            pool.req_to_token[row, :length] = prefix_slots[start:start + length]
-            last[i] = prefix_slots[start + length - 1]
+        if shared:
+            pool.req_to_token[row, :shared] = prefix_slots[:shared]
+            last[i] = prefix_slots[shared - 1]
+        if length > shared:
+            private = length - shared
+            pool.req_to_token[row, shared:length] = prefix_slots[start:start + private]
+            last[i] = prefix_slots[start + private - 1]
         start += capacity
     if page == 1:
         locations = allocator.alloc(sum(query))
@@ -422,7 +443,10 @@ def _batch(bench, runner, case, step):
     torch, device = bench.torch, runner.device
     prefix, query, starts, lengths, seq = _layout(case, step)
     requests = _special(case).requests if case["family"] == "v4" else _requests
-    rows, locations = requests(bench, runner, prefix, query)
+    if case.get("shared_prefix_tokens"):
+        rows, locations = requests(bench, runner, prefix, query, shared=case["shared_prefix_tokens"])
+    else:
+        rows, locations = requests(bench, runner, prefix, query)
     phase = case["phase"]
     mode = MODES[phase]
     count = sum(query)
@@ -465,7 +489,7 @@ def _batch(bench, runner, case, step):
     )
     batch.spec_info = _spec_input(torch, batch, case, step, lengths, rows,
                                   runner.req_to_token_pool.req_to_token)
-    if case["family"] == "v4":
+    if case["family"] in ("v4", "hy4") or case.get("variant") == "glm_5_3":
         _special(case).prepare_batch(bench, runner, case, batch, step)
     if hasattr(batch, "kv_loc_plan"):
         # Mirror ForwardBatch.init_new after the speculative window is known.
@@ -591,6 +615,8 @@ class Session:
                     torch, runner.token_to_kv_pool, batch.out_cache_loc, runner.page_size
                 )
             runner.model.prepare(case, batch)
+            if self.backend == "dsv4" and case.get("candidate_reuse"):
+                self.special.prepare_candidates(runner, batch, self._dirty)
             runner.model.observed["forward_mode"] = batch.forward_mode.name
             if self.backend in ("fa3", "dsa"):
                 runner.attn_backend.speculative_step_id = step["substep"]
