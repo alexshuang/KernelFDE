@@ -8,6 +8,42 @@ from module_specs import estimate, layer_spec
 from module_native import SPARSE_PAGES, rejection, resolve_backend
 
 
+def size_selection(cases, all_cases=False):
+    """Choose actual, distinct per-rank sizes, independently of Excel row order."""
+    if all_cases:
+        return {c["id"]: "explicit size selection" for c in cases}
+    groups = defaultdict(lambda: defaultdict(list))
+    for c in cases:
+        key = (c["input_len"], c["module"], c["phase"], c["source_stage"], c["rank"])
+        axis = c["q_tokens"] if c["stage"] == "prefill" else c["batch"]
+        groups[key][axis].append(c["id"])
+    selected = {}
+    for sizes in groups.values():
+        values = sorted(sizes)
+        for index, reason in ((0, "minimum"), (len(values) // 2, "upper median"), (-1, "maximum")):
+            # Same query count with a different measured prefix remains a
+            # separate workload. Never average two observed sizes.
+            for cid in sizes[values[index]]:
+                selected.setdefault(cid, reason + " per-rank size")
+    return selected
+
+
+def _filter_sizes(cfg, args):
+    cases = cfg["cases"]
+    axis = "q_tokens" if cfg["stage"] == "prefill" else "batch"
+    selected = getattr(args, "q_tokens" if axis == "q_tokens" else "bs", None)
+    length = getattr(args, "input_len", None)
+    filtered = [c for c in cases if (length is None or length == c["input_len"])
+                and (not args.module or c["module"] == args.module)
+                and (not args.phase or c["phase"] == args.phase)
+                and (not args.row or args.row in c["targets"])]
+    matches = [c for c in filtered if selected is None or selected == c[axis]]
+    if not matches:
+        raise ValueError(f"no matching case. Input lengths: {sorted({c['input_len'] for c in cases})}. "
+                         f"Available {axis} for these filters: {sorted({c[axis] for c in filtered})}")
+    return size_selection(matches, getattr(args, "all_cases", False) or selected is not None or args.row)
+
+
 def _prefill_depth(case):
     # The sparse attention K axis is a window/top-k width, not a KV depth.
     if case["family"] in ("v4", "glm"):
@@ -81,7 +117,7 @@ def _prefill_step(case, items, first):
 def steps(case, rounds, seed, first=0):
     # Sparse tensor widths (e.g. DSA top-k 2048, V4 SWA 128) describe the
     # attention selection. The native indexer still addresses the full history.
-    sparse = case["family"] in ("v4", "glm")
+    sparse = case["family"] in ("v4", "glm", "hy4")
     if case["phase"] == "prefill":
         for ix, chunk in enumerate(case["chunks"]):
             step = dict(chunk, round=ix, substep=0, accepted=[])
@@ -107,6 +143,10 @@ def steps(case, rounds, seed, first=0):
     for ix in range(first + rounds):
         accepted = []
         for _ in range(batch):
+            if case.get("format") == "sizes" and case.get("accept_length") is not None:
+                mean = min(draft + 1, max(1, case["accept_length"]))
+                accepted.append(int(mean) + int(rng.random() < mean - int(mean)))
+                continue
             n = 1
             while n <= draft and rng.random() < (case.get("accept_probability") or 0):
                 n += 1
@@ -134,7 +174,11 @@ def build_groups(cfg, args):
     local_groups = {}
     requested = getattr(args, "requested_backend", getattr(args, "backend", None))
     first = getattr(args, "one_chunk", False)
-    selected = prefill_selection(cfg["cases"], args.row, first) if cfg["stage"] == "prefill" else None
+    selected = None
+    if cfg.get("format") == "sizes":
+        selected = _filter_sizes(cfg, args)
+    elif cfg["stage"] == "prefill":
+        selected = prefill_selection(cfg["cases"], args.row, first)
     for c in cfg["cases"]:
         ordinal = local_groups.setdefault(c["group"], len(local_groups))
         if selected is not None and c["id"] not in selected:
@@ -154,7 +198,11 @@ def build_groups(cfg, args):
         c.update(backend=backend, requested_backend=requested, backend_reason=selection)
         if backend == "dsa" and not conflict:
             c.update(getattr(args, "dsa_options", {}))
-            if c.get("dsa_prefill_backend") == "triton_sparse_mla":
+            if c["family"] == "hy4" and any(
+                val.startswith("triton") for val in getattr(args, "dsa_options", {}).values()
+            ):
+                conflict = "HYV4 learnable sink requires native FlashMLA DSA. Omit sub-backend overrides."
+            elif c.get("dsa_prefill_backend") == "triton_sparse_mla":
                 # DAS checks this at construction, even for a decode-only workload.
                 if c.get("dsa_decode_backend") == "triton" or c["q_heads"] > 32:
                     conflict = ("triton_sparse_mla requires CUDA SM90+ and at most 32 Q heads "
@@ -224,6 +272,22 @@ def build_groups(cfg, args):
             max_requests=max(len(s["query_lens"]) for s in all_steps),
             max_context=max(max(a + b for a, b in zip(s["query_lens"], s["position_lens"]))
                             for s in all_steps))
+        if cases[0].get("shared_prefix_tokens"):
+            page = cases[0]["page_size"]
+            # max_tokens remains the logical bound for validating the batch.
+            # Reuse only the fully cached pages common to every request.
+            required = []
+            for c in cases:
+                common = c["shared_prefix_tokens"]
+                if common % page:
+                    raise ValueError(f"{c['id']}: shared prefix is not page aligned")
+                for step in c["steps"]:
+                    if common > min(step["prefix_lens"]):
+                        raise ValueError(f"{c['id']}: shared pages exceed available history")
+                    slots = common + sum((p + q - common + page - 1) // page * page
+                                         for p, q in zip(step["prefix_lens"], step["query_lens"]))
+                    required.append(max(slots, c.get("pool_tokens", 0)))
+            capacity["physical_tokens"] = max(required)
         for c in cases:
             c.update(capacity)
             c["memory"] = estimate(c)
@@ -236,7 +300,12 @@ def build_groups(cfg, args):
 
 def summary(cases, idx):
     return {"worker": idx, "module": cases[0]["module"], "backend": cases[0]["backend"], "cases": [
-        {**{k: c[k] for k in (
+        {**({k: c[k] for k in ("variant", "input_len", "batch", "q_tokens", "logical_layer",
+                               "index_strategy", "chunk_kind", "source_rows", "model_precision",
+                               "parallel", "speculative", "accept_length", "shared_prefix_tokens",
+                               "physical_tokens", "pool_tokens") if k in c}
+             if c.get("format") == "sizes" else {}),
+         **{k: c[k] for k in (
             "id", "row", "derived", "targets", "phase", "rank", "memory", "unsupported_reason",
             "runtime_group", "source_group", "public_group", "module",
             "logical_shapes", "logical_dtypes", "shape_cell", "dtype_cell", "source_stage",

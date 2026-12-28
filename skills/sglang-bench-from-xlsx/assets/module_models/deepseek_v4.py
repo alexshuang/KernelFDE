@@ -6,6 +6,7 @@ Only construction of the outer language model is scoped to the XLSX wrapper.
 """
 
 from contextlib import contextmanager
+from copy import copy
 from functools import wraps
 from importlib import import_module
 import re
@@ -16,7 +17,7 @@ from module_models.v4_cache import cache_bytes, init_cache, requests, snapshot, 
 
 __all__ = ["resolve", "configure", "options", "preflight", "loading", "validate", "build",
            "prepare", "invoke", "post_load_weights", "prepare_batch", "attention_targets",
-           "cache_bytes", "init_cache", "requests", "snapshot"]
+           "cache_bytes", "init_cache", "requests", "snapshot", "prepare_candidates"]
 
 
 _ARCH = "DeepseekV4ForCausalLM"
@@ -42,6 +43,11 @@ def resolve(case):
     elif main and case["phase"] in ("prefill", "decode", "target_verify"):
         ratio = {"SWA": 0, "CSA": 4, "HCA": 128}[main[2]]
         native = dict(module=_MODULE, class_name="DeepseekV4DecoderLayer")
+    elif (case.get("v41_config") and case["module"] in
+          ("v41_SWA", "v41_C1", "v41_C1_reuse", "v41_C2")
+          and case["phase"] in ("prefill", "target_verify")):
+        ratio = {"v41_SWA": 0, "v41_C2": 2}.get(case["module"], 1)
+        native = dict(module=_MODULE, class_name="DeepseekV4DecoderLayer")
     else:
         return dict(reason=f"Unknown V4 layer/phase: {case['module']} / {case['phase']}")
     native.update(layer_id=0, compress_ratio=ratio)
@@ -52,22 +58,11 @@ def resolve(case):
     return native
 
 
-def _configure(case, native, hash_route):
-    if case.get("page_size") not in (None, 256):
-        raise ValueError("DAS dsv4 requires page_size=256, separately from the 128-token SWA window")
-    if not case.get("page_size"):
-        case.update(page_size=256, page_size_source="DAS dsv4 GPU physical page")
-    if (case["head_dim"], case["v_dim"], case["kv_heads"]) != (512, 512, 1):
-        raise ValueError("dsv4 requires MQA with Dq=Dv=512 and one shared KV head")
-    if case["dtype"] != "bfloat16" or case["kv_dtype"] not in ("fp8_e4m3", "bfloat16"):
-        raise ValueError("expected BF16 activations and FP8 E4M3 or BF16 KV")
+def _check_v4_ops(case, spec, ratio, hash_route):
+    """The original workbook supplies explicit weights for each V4 path."""
     ops = {op["op_name"]: op for op in case["ops"]}
-    spec = layer_spec(case)
     h, heads = case["hidden_size"], case["q_heads"]
     groups, rank, q_rank = spec["groups"], spec["o_rank"], spec["q_rank"]
-    ratio = native["compress_ratio"]
-    if heads not in (64, 128) or not groups or heads % groups or spec["rope"] != 64:
-        raise ValueError("unsupported grouped O projection, Q head count or RoPE dimension")
     expected = {
         "wq_a": [h, q_rank], "wq_b": [q_rank, heads * 512], "wkv": [h, 512],
         "wo_a": [groups, heads * 512 // groups, rank], "wo_b": [groups * rank, h],
@@ -85,11 +80,6 @@ def _configure(case, native, hash_route):
     mult = hc[2][0]
     if not mult or hc[0][-1] != h * mult or hc[1] != [h * mult, mult * (mult + 2)]:
         raise ValueError("inconsistent HC pre-projection layout")
-    size, shared = spec["intermediate"], spec["shared"]
-    if not size or size not in (shared, shared * case["parallel"]["tp"]):
-        raise ValueError("shared expert width is not one expert or its TP slice")
-    if not 0 < spec["top_k"] <= spec["experts"]:
-        raise ValueError("invalid expert routing dimensions")
     index_heads = ops["indexer_weights_proj"]["input_shapes"][1][-1] if ratio == 4 else 64
     index_topk = 1024 if heads == 128 else 512
     if ratio == 4:
@@ -100,6 +90,39 @@ def _configure(case, native, hash_route):
         if index_topk not in (512, 1024):
             raise ValueError("DAS C4 indexer requires top-k 512 or 1024")
     vocab = ops["moe_hash_routing"]["input_shapes"][1][0] if hash_route else 129280
+    return mult, index_heads, index_topk, vocab
+
+
+def _configure(case, native, hash_route):
+    if case.get("page_size") not in (None, 256):
+        raise ValueError("DAS dsv4 requires page_size=256, separately from the 128-token SWA window")
+    if not case.get("page_size"):
+        case.update(page_size=256, page_size_source="DAS dsv4 GPU physical page")
+    if (case["head_dim"], case["v_dim"], case["kv_heads"]) != (512, 512, 1):
+        raise ValueError("dsv4 requires MQA with Dq=Dv=512 and one shared KV head")
+    if case["dtype"] != "bfloat16" or case["kv_dtype"] not in ("fp8_e4m3", "bfloat16"):
+        raise ValueError("expected BF16 activations and FP8 E4M3 or BF16 KV")
+    spec = layer_spec(case)
+    h, heads = case["hidden_size"], case["q_heads"]
+    groups, rank, q_rank = spec["groups"], spec["o_rank"], spec["q_rank"]
+    ratio = native["compress_ratio"]
+    if heads not in (64, 128) or not groups or heads % groups or spec["rope"] != 64:
+        raise ValueError("unsupported grouped O projection, Q head count or RoPE dimension")
+    v41 = case.get("v41_config")
+    if v41:
+        if (ratio != v41["ratio"] or heads != 64 or case["kv_dtype"] != "fp8_e4m3"
+                or case["draft_tokens"] != 5 or v41["swa_indices"] != (192 if "stage_id" in native else 128)
+                or v41["index_topk"] != 512 or v41["index_n_heads"] != 32):
+            raise ValueError("inconsistent V4.1 compressor, SWA window, DSpark or indexer geometry")
+        mult = v41["hc_mult"]
+        index_heads, index_topk, vocab = v41["index_n_heads"], v41["index_topk"], v41["vocab_size"]
+    else:
+        mult, index_heads, index_topk, vocab = _check_v4_ops(case, spec, ratio, hash_route)
+    size, shared = spec["intermediate"], spec["shared"]
+    if not size or size not in (shared, shared * case["parallel"]["tp"]):
+        raise ValueError("shared expert width is not one expert or its TP slice")
+    if not 0 < spec["top_k"] <= spec["experts"]:
+        raise ValueError("invalid expert routing dimensions")
     # Preserve the type of router even though the local cache only has slot 0.
     params = dict(
         architectures=[_ARCH], model_type="deepseek_v4", num_hidden_layers=1,
@@ -127,21 +150,35 @@ def _configure(case, native, hash_route):
         "bases; unit YaRN factor without a checkpoint. Physical page 256, SWA window 128.",
     ]
     extra = 3 * h * (size - shared)
-    if ratio:
-        extra += h * expected["compressor_wkv_gate"][1]
+    if v41:
+        params.update(model_type="deepseek_v41", q_head_norm=False, hc_pre_from_prev_sublayer=True,
+                      kv_source_layer_ids=[0] if ratio else [], index_source_layer_ids=[0] if ratio else [])
+        if ratio:
+            extra += h * ratio * 512 + q_rank * index_heads * 128 + h * index_heads + 512 * 128
+        if ratio == 1:
+            params.update(candidate_source_layer_id=0, candidate_topk_blocks=v41["candidate_topk_blocks"],
+                          candidate_block_size=v41["candidate_block_size"])
+        native.update(logical_layer=case["logical_layer"], candidate_reuse=bool(case.get("candidate_reuse")))
+        notes.append(f"V4.1 logical L{case['logical_layer']} mapped to slot 0. {case['model_precision']} "
+                     "records checkpoint precision only. No checkpoint quantized MoE or Engram.")
+        if case.get("candidate_reuse"):
+            notes.append("A separate untimed native C1 source pass supplies the candidate table.")
+    elif ratio:
+        extra += h * (2048 if ratio == 4 else 1024)
     if ratio == 4:
         extra += q_rank * index_heads * 128 + h * (512 + index_heads)
-        if "indexer_topk" not in ops:
+        if not any(op["op_name"] == "indexer_topk" for op in case["ops"]):
             notes.append(f"Missing top-k row. Using {index_topk} for {heads} Q heads.")
     if "stage_id" in native:
         # Stage 0 owns an upstream target feature projection. The body forward
         # takes already prepared HC streams and does not invoke this projection.
-        native.update(num_stages=3, num_target_layers=1)
+        native.update(num_stages=3, num_target_layers=v41["target_layers"] if v41 else 1)
         if native["stage_id"] >= native["num_stages"]:
             raise ValueError("only the three-stage DSpark body is mapped")
-        notes.append("Three DSpark stages. One unused target projection input at stage 0.")
+        notes.append("DSpark stage 0 represents three stages with the same SWA shape." if v41 else
+                     "Three DSpark stages. One unused target projection input at stage 0.")
         if native["stage_id"] == 0:
-            extra += h * h
+            extra += h * h * native["num_target_layers"]
     native.update(params=params, input_width=h * mult, vocab_size=vocab,
                   extra_weight_elements=extra, assumptions=notes)
 
@@ -158,6 +195,10 @@ def options(case, options):
         raise NotImplementedError("Native V4 requires --attention-backend dsv4")
     options.update(page_size=256, kv_cache_dtype=case["kv_dtype"],
                    disable_shared_experts_fusion=True, swa_full_tokens_ratio=swa_ratio(case))
+    if case.get("v41_config"):
+        # The normal decoder replay optimization clips late layers to a
+        # 128-row suffix. Here each case specifies every Q row to execute.
+        options["enable_decoder_swa_bounded_replay"] = False
     if case["phase"] in ("target_verify", "dspark"):
         gamma = int(case["draft_tokens"])
         options.update(speculative_algorithm="DSPARK", speculative_num_steps=1,
@@ -252,7 +293,7 @@ def loading(bench, case, entry_class):
 def _check_triton_inputs(inputs, ratio, pool):
     q = inputs["q"]
     if (not inputs["is_fp8_kvcache"] or q.ndim != 4 or q.shape[-1] != 512
-            or inputs["head_dim_v"] != 512 or ratio not in (0, 4, 128)):
+            or inputs["head_dim_v"] != 512 or ratio not in (0, 1, 2, 4, 128)):
         raise NotImplementedError("HCU Triton MLA requires V4 FP8 KV, 4-D Q and head_dim_v=512")
     # DAS exposes uint8 storage as a float8 view. Preserve page padding and
     # offsets, including those of compressed C4 / C128 pages.
@@ -303,6 +344,15 @@ def validate(runner, case, options):
     if (not isinstance(pool, DeepSeekV4TokenToKVPool) or runner.page_size != 256
             or pool.sliding_window != 128 or pool.compression_ratios != [case["native"]["compress_ratio"]]):
         raise NotImplementedError("DAS did not construct the requested one-layer V4 cache")
+    if case.get("v41_config"):
+        ratio = case["native"]["compress_ratio"]
+        if not getattr(backend, "is_dsv41", False):
+            raise NotImplementedError("DAS backend did not select the deepseek_v41 model path")
+        if ratio:
+            if (ratio not in backend.low_ratios or pool.source_layer_of(0) != 0
+                    or pool.get_extra_key_page_size(0) != runner.page_size // ratio
+                    or not pool.index_pools[ratio].use_fp4_indexer):
+                raise NotImplementedError(f"V4.1 C{ratio} requires a native KV source and FP4 index pool")
     if case["phase"] in ("target_verify", "dspark"):
         draft_width = getattr(backend, "speculative_num_draft_tokens", None)
         if draft_width is None:
@@ -372,15 +422,73 @@ def prepare(layer, case, positions, forward_batch):
     import torch
     x = torch.randn((positions.numel(), layer.hc_mult, case["hidden_size"]),
                     dtype=torch.bfloat16, device=positions.device)
+    if case.get("v41_config") and case["phase"] == "target_verify":
+        from sglang.srt.environ import envs
+        from sglang.srt.utils import is_hcu
+        if is_hcu() and envs.SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE.get():
+            forward_batch.prepare_hcu_moe_valid_token_mask(x.shape[0])
+    # On HIP/HCU V4.1 consumes the preceding sublayer's mHC pre-mix.
+    # The first layer and first draft stage start without a previous mix.
+    if (case.get("v41_config") and case["logical_layer"] > 0
+            and hasattr(layer, "forward_hc_pre_from_prev")):
+        pre = torch.rand(x.shape[:2], dtype=torch.float32, device=x.device)
+        return dict(hidden_states=x, prev_pre=pre)
     return dict(hidden_states=x)
 
 
+def prepare_candidates(runner, batch, dirty):
+    """Produce native C1 candidate metadata outside observation and timing.
+
+    The V4.1 publishing and consuming layers have matching projection and KV
+    dimensions. This one-slot benchmark reuses its dummy weights, switching
+    the indexer's role according to the two original logical layer numbers.
+    """
+    import torch
+    model = runner.model
+    backend = runner.attn_backend
+    indexer = model.layer.self_attn.indexer
+    if not all(hasattr(indexer, field) for field in ("is_candidate_source", "uses_candidates")):
+        raise NotImplementedError("V4.1 C1 replay requires a candidate-aware native indexer")
+    observed = model.observed.copy()
+    indexer.is_candidate_source, indexer.uses_candidates = True, False
+    try:
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            runner.forward(copy(batch))
+            published = getattr(backend.forward_metadata, "candidate_metadata", None)
+            if published is None:
+                raise NotImplementedError("DAS did not publish candidate metadata for this V4.1 C1 batch")
+            # Candidate construction can use its own CUDA stream.
+            torch.cuda.synchronize()
+    finally:
+        indexer.is_candidate_source, indexer.uses_candidates = False, True
+        model.reset_inputs()
+        model.observed.clear()
+        model.observed.update(observed)
+        for buf, indices, original in dirty:
+            buf.index_copy_(0, indices, original)
+    model.inputs["candidate_metadata"] = published
+    model.observed["candidate_metadata"] = type(published).__name__
+
+
 def invoke(layer, inputs, positions, forward_batch):
+    if "candidate_metadata" in inputs:
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+        inputs = inputs.copy()
+        get_attn_backend().forward_metadata.candidate_metadata = inputs.pop("candidate_metadata")
     if hasattr(layer, "stage_id"):
         result = layer(positions=positions, forward_batch=forward_batch, **inputs)
         # NonCudaDSparkMixin returns (hidden, prev_pre). CUDA hands its
         # boundary output directly to the native residual stream's final read.
         return result[0] if isinstance(result, tuple) else result
+    if (getattr(layer, "hc_pre_from_prev_sublayer", False)
+            and hasattr(layer, "forward_hc_pre_from_prev")):
+        from sglang.srt.models.deepseek_v4_mhc import HcState
+        # This is the non-CUDA DeepseekV4Model loop's native V4.1 entry.
+        state = layer.forward_hc_pre_from_prev(
+            positions=positions, state=HcState(inputs["hidden_states"], inputs.get("prev_pre")),
+            input_ids=forward_batch.input_ids, input_ids_global=forward_batch.input_ids,
+            forward_batch=forward_batch)
+        return state.materialized(layer.hc_cfg).residual
     result = layer(
         positions=positions, input_ids=forward_batch.input_ids,
         input_ids_global=forward_batch.input_ids, forward_batch=forward_batch, **inputs)

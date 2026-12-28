@@ -22,7 +22,7 @@ def _observe(case, step, out, session):
     n = sum(step["query_lens"])
     v4 = case.get("family") == "v4"
     shape = [n, case["hidden_size"]]
-    if v4:
+    if v4 or case.get("family") == "hy4":
         shape.insert(1, case["native"]["params"]["hc_mult"])
     if list(out.shape) != shape:
         raise RuntimeError(f"module output {list(out.shape)} != {shape}")
@@ -84,6 +84,26 @@ def _observe(case, step, out, session):
                  and q_dtype in ("float8_e4m3fn", "float8_e4m3fnuz"))
     if q_dtype != case["dtype"] and not fused_fp8:
         raise RuntimeError(f"Q dtype {actual[0]['dtype']} != {case['dtype']}")
+    if case.get("format") == "sizes":
+        from module_sglang import MODES
+        mode = observed.get("forward_mode")
+        if mode != MODES[case["phase"]] or n != case["q_tokens"]:
+            raise RuntimeError(f"wrong role or local query count: {mode}, {n} at {case['shape_cell']}")
+        # Excel describes the Attention API. RadixAttention can see flattened
+        # or split Q, and the final launcher can also see quantized Q.
+        if observed["branch"] == "expanded_mha":
+            raise NotImplementedError("Expanded MHA cannot verify the worksheet's sparse MLA path")
+        if case["family"] == "hy4":
+            indices = observed.get("topk_indices") or {}
+            if (indices.get("shape") != [n, case["index_topk"]]
+                    or indices.get("dtype") != "torch.int32"):
+                raise NotImplementedError(f"Unexpected HY4 top-k handoff: {indices}")
+        observed["worksheet"] = dict(
+            source=case["source"], cell=case["shape_cell"], stage=case["source_stage"],
+            role=case["phase"], logical_layer=case["logical_layer"], input_len=case["input_len"],
+            q_tokens=n, q_shape=case["logical_shapes"][0], q_dtype=case["logical_dtypes"][0],
+            q_at_module=actual[0], transform=observed["branch"], quantized_before_cache=fused_fp8,
+            shared_prefix_tokens=case.get("shared_prefix_tokens", 0))
     return observed
 
 
@@ -322,18 +342,21 @@ def _run_case(session, capture, case, args, folder, result):
 
 def _capture_for_group(cases, args, resolved=None):
     if args.backend == "dsa":
-        from module_models import glm_dsa
+        if cases[0].get("family") == "hy4":
+            from module_models import hy4 as dsa
+        else:
+            from module_models import glm_dsa as dsa
         # The offline candidates cannot predict the device's choice. DSA looks
         # up the selected entry at forward time. Bind it after resolution and
         # never copy resolved values back into the user's ServerArgs options.
-        effective = {k: resolved[k] for k in glm_dsa.DSA_FIELDS}
+        effective = {k: resolved[k] for k in dsa.DSA_FIELDS}
         for case in cases:
             active = {**case, **effective}
-            glm_dsa.preflight(active)
+            dsa.preflight(active)
             for key in ("targets_to_capture", "profile_targets"):
                 targets = case.get(key, [])
                 if any(t.get("optional") for t in targets):
-                    case[key] = (glm_dsa.attention_targets(case["phase"], active)
+                    case[key] = (dsa.attention_targets(case["phase"], active)
                                  + [t for t in targets if not t.get("optional")])
     elif args.backend == "dsv4":
         from module_models import deepseek_v4

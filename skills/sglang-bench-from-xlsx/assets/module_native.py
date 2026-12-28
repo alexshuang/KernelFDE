@@ -3,7 +3,7 @@
 from importlib import import_module
 
 
-SPECIAL = {"glm": "dsa", "v4": "dsv4"}
+SPECIAL = {"glm": "dsa", "v4": "dsv4", "hy4": "dsa"}
 SPARSE_PAGES = {"dsa": 64, "dsv4": 256}
 BACKEND_MODULES = {
     "triton": "triton_backend", "fa3": "flashattention_backend",
@@ -16,6 +16,7 @@ def resolve_backend(case, requested=None):
     required = SPECIAL.get(case.get("family"))
     selected = requested or required or "triton"
     reason = ("explicit argument" if requested else
+              "native HYV4 gated MLA with DSA and attention sink" if case.get("family") == "hy4" else
               "native GLM sparse MLA with DSA indexer" if required == "dsa" else
               "native DeepSeek V4 / DSpark SWA and compressed KV" if required else
               "default Triton")
@@ -39,8 +40,12 @@ def preflight(backend, case=None):
             from module_models import deepseek_v4
             deepseek_v4.preflight()
         elif backend == "dsa":
-            from module_models import glm_dsa
-            glm_dsa.preflight(case)
+            if case and case.get("family") == "hy4":
+                from module_models import hy4
+                hy4.preflight(case)
+            else:
+                from module_models import glm_dsa
+                glm_dsa.preflight(case)
         import_module("sglang.srt.layers.attention." + BACKEND_MODULES[backend])
     except (ImportError, OSError, AttributeError) as exc:
         raise NotImplementedError(f"{backend} dependency unavailable: {exc}") from exc
@@ -57,6 +62,9 @@ def adapter_for(family):
     if family == "v4":
         from module_models import deepseek_v4
         return deepseek_v4
+    if family == "hy4":
+        from module_models import hy4
+        return hy4
     raise NotImplementedError(f"No native single-device module adapter for {family}")
 
 
