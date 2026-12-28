@@ -45,6 +45,8 @@ description: 从现有项目提取指定 Triton 算子，交付独立推理、�
 
 每次只向 [profiling 工作目录](references/profile-workspace.md) 交付一个 PT。首次采样前登记清单和 Git，预跑从 tune 入口调优并测速。xprof 采集后用 xcu 导出 XCD metrics 和派发耗时。已有目录用 `render_profiling.py prepare` 在新位置生成基线。共享逻辑的改动提交在技能的程序和模板中，`output/` 由生成流程发布。
 
+`prof_<stem>.py --case` 在算子采样结束后独立测量 HBM 读写带宽、BF16/FP16/FP8 矩阵算力和 FP32 向量算力。核对 `output/hardware-peaks.json` 中的 `hardware_id` 与派发设备的 `<arch>_cu<数量>` 一致，并检查六项实测结果或缺项原因。GPU 名称仅供展示。[测量口径与回传格式](references/profiling.md#硬件带宽与算力实测)
+
 提供 PT 时复制全部匹配的原始 dump。replay 从 tune 导入同签名算子，默认回放并测速全部 PT，支持 `-p <hash>` 或 `--selected-cases`、只回放的 `-nb` 及只列出的 `--list`。代表输入通过 `input_shapes.json` 的 `selected_cases[].source` 绑定原始 PT。详细接口见 [采集输入与回放](references/recorded-inputs.md)。
 
 ## 5. 验收与归档

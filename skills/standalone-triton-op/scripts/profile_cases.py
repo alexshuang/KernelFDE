@@ -145,6 +145,12 @@ def _profile(root, config, pt, case):
     run = json.loads(workspace._regular_file(root, "output/profile-run.json").read_bytes())
     if run.get("manifest_sha256") != workspace._file_sha256(root / workspace.MANIFEST):
         raise ValueError("Missing a successful run for this profiling manifest")
+
+    # Measure outside xprof and the operator's benchmark, before publishing either archive.
+    import hardware_peaks
+
+    report = hardware_peaks.collect(run, config["environment"])
+    workspace._write(root / "output" / "hardware-peaks.json", workspace._json_bytes(report))
     archive = datetime.now().strftime("output_%Y%m%d%H%M%S.tar.gz")
     subprocess.run(["tar", "-czf", archive, "output"], cwd=root, check=True)
 
