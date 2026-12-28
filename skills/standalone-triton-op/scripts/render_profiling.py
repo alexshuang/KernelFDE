@@ -18,6 +18,8 @@ SCRIPTS = Path(__file__).resolve().parent
 TEMPLATES = SCRIPTS.parent / "assets" / "profiling"
 COLLECTOR = "collect_profile_artifacts.py"
 HELPERS = ("profile_workspace.py", "profile_environment.py", "inspect_kernel_inputs.py")
+# Used by the outer builder only. Keep the sealed replay and its manifest unchanged.
+PEAK_HELPERS = ("hardware_peaks.py", "hbm_peaks.py", "compute_peaks.py")
 GENERATED = ("prof.py", "prof.sh", *HELPERS)
 IDENTIFIER = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*\Z")
 
@@ -115,7 +117,7 @@ def install_builder(directory: Path, *, stem, operator, entry, case_source, code
         directory / f"prof_{stem}.py": (SCRIPTS / "profile_cases.py").read_bytes(),
         templates / "builder.json": workspace._json_bytes(config),
         templates / "capture_case.py": (TEMPLATES / "capture_case.py").read_bytes(),
-        **{templates / name: (SCRIPTS / name).read_bytes() for name in HELPERS},
+        **{templates / name: (SCRIPTS / name).read_bytes() for name in (*HELPERS, *PEAK_HELPERS)},
         **{templates / name: data for name, data in scripts.items()},
     }, replace)
 

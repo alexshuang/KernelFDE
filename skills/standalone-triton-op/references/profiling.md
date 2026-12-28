@@ -87,6 +87,25 @@ xcu stats -P "$trace" \
 
 独立提取的 `prof_<stem>.py` 在采样成功后用 `tar` 从工作目录打包，使归档顶层为 `output/`。先写临时归档，成功后发布为 `output_<YYYYMMDDHHMMSS>.tar.gz`，同时保留最新的 `output/`。`prof.sh` 退出时清理本轮 cache、xcu 临时目录和运行锁，保留失败诊断及历史采样。
 
+## 硬件带宽与算力实测
+
+每次运行新生成的 `prof_<stem>.py --case`，构建器在算子采样成功后、打包前单独启动测量进程。六项测试各测一次，供本次采样的全部 kernel 共用。它们不进入算子的 benchmark 和 xprof 派发表。`--list-cases` 无需 GPU。直接执行内层 `prof.sh` 或 `prof.py` 沿用原流程。
+
+结果保存在工作目录的 `output/hardware-peaks.json`，同时进入 `output_*.tar.gz` 和工作目录 ZIP。旧提取包可按原有参数运行 `render_profiling.py builder ... --replace`，一并更新外层脚本和 `profiling_templates/`。
+
+**设备匹配。** 测量进程按回放的设备序号选卡，重新读取 Triton 的 `target.arch` 和 PyTorch 的 `multi_processor_count`。两者组成 `hardware_id`，例如 `gfx938_cu72`。同名设备的 CU 数量或架构不同，标识就不同。名称和设备序号不参与标识。字段缺失或硬件不匹配时，报告写明原因，不使用其他设备的数据。
+
+**报告字段。** `run_id` 和 `build_id` 对应本次 `output/profile-run.json`，`device` 记录回放设备，`measurement_environment` 记录测量时的设备与运行栈。`metrics` 下的每项均有 `status`。成功为 `ok`，明确不支持为 `unsupported`，其他异常为 `failed`。缺项附 `reason` 并保留其他结果。如果个别测试规模失败，成功项的 `failed_attempts` 记录失败的尝试。
+
+| `metrics` 项 | 测量内容 | 成功时的吞吐量字段 |
+|---|---|---|
+| `hbm_read`、`hbm_write` | 分别连续读和连续写。工作集至少 512 MiB，能读取 L2 容量时至少为其四倍。读测试每块只写一个校验值，带宽只计读取载荷。 | `bandwidth_gb_s`，十进制 GB/s |
+| `bf16_matmul`、`fp16_matmul` | 用对应精度执行 4096 和 8192 阶方阵乘法，按 `2 × M × N × K` 统计浮点运算。 | `tflops`，TFLOP/s |
+| `fp8_matmul` | FP8 输入、BF16 输出的缩放矩阵乘法，记录实际采用的 FP8 编码。 | `tflops`，TFLOP/s |
+| `fp32_vector` | 用 Triton 执行 FP32 向量乘加，每次 FMA 计两次浮点运算。 | `tflops`，TFLOP/s |
+
+每种配置先预热 5 次，再用 GPU 事件计时 20 次，取中位耗时。多种配置中保留吞吐量最高的一组，`duration_ms`、载荷字节数或运算量均对应这组测试。结果表示该设备在本次运行环境、测试方法和规模下达到的吞吐量，不能当作厂商理论规格。
+
 ## 发布与验收
 
 独立提取交付时，构建器在启动采样前检查发布目标，在打包前按 [交接清单](profile-workspace.md) 核对运行文件与 Git 提交。将完整工作目录及其中的 `output/` 和 `.tar.gz` 发布到 `-o` 指定的父目录，命名为 `<op>-<完整hash>/`，并生成同名 ZIP。省略 `-o` 时使用 `./profiling_dir/`。TritonX 文件名的 hash 对张量只取 shape 和 dtype。不同分布的用例可能同名，遇到已存在的目录或 ZIP 会停止，请为这类用例指定不同的 `-o`。
