@@ -17,6 +17,8 @@ import json
 import symtable
 from pathlib import Path
 
+import profile_workspace as workspace
+
 
 def fingerprint(node):
     return ast.dump(node, include_attributes=False)
@@ -202,6 +204,9 @@ def verify(source, extracted, entries=(), wrappers=(), import_only=(), tuned=())
     old_tree, new_tree = ast.parse(source), ast.parse(extracted)
     old, new = definitions(old_tree), definitions(new_tree)
     errors, review, checked = [], [], []
+    data = extracted.encode("utf-8")
+    if workspace.normalize_config_loader(data) != data:
+        errors.append(f"Use {workspace.CONFIG_DIRECTORY}/ for the extracted inference configuration loader")
     constants = {}
     for node in new_tree.body:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):

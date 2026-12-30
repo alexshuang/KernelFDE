@@ -146,24 +146,50 @@ def _build_combined(baseline, candidates, plans, proposal, comparison, scratch):
     return workspace.package(baseline, combined), commits
 
 
+def _patch_context(patch: bytes) -> bytes:
+    """An explicit patch may have been authored against the unmigrated source."""
+    if b"\n _CONFIG_DIR" not in patch:
+        return patch
+    lines = patch.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        # A leading space denotes unchanged context. Never rewrite an edit.
+        if line.startswith(b" _CONFIG_DIR"):
+            try:
+                lines[index] = b" " + workspace.normalize_config_loader(line[1:])
+            except SyntaxError:
+                continue  # Multiline context is not a complete assignment.
+    return b"".join(lines)
+
+
 def _apply_candidate(baseline, candidate, plan, comparison, allowed):
     workspace.clone(baseline, candidate, proposal=plan.proposal, comparison_run=comparison, shared_input=True)
-    args = ("--3way", "--cached") if plan.prior_commit else ("--cached",)
-    workspace._git(candidate, "apply", *args, "--", str(plan.patch))
+    if plan.prior_commit:
+        workspace._git(candidate, "apply", "--3way", "--cached", "--", str(plan.patch))
+    else:
+        patch = _patch_context(plan.patch.read_bytes())
+        workspace._git(candidate, "apply", "--cached", "-", stdin=patch)
     changed = workspace._git_paths(candidate, "diff", "--cached", "--no-renames", "--name-only", "-z", "--")
     if changed - allowed:
         raise ValueError(f"Patch for {plan.name} changes files outside the profiling manifest's allowed scope")
-    if plan.prior_commit and changed:
+    if changed:
         workspace._git(candidate, "checkout-index", "--force", "--", *sorted(changed))
-    elif not plan.prior_commit:
-        workspace._git(candidate, "apply", "--", str(plan.patch))
     message = plan.detail if plan.detail.startswith("优化详情：") else f"优化详情：{plan.detail}"
     return workspace.package(baseline, candidate, message=message)
 
 
-def _commit_diff(source: Path, start: str, end: str) -> bytes:
-    return workspace._git(source, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
-                          "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", start, end, "--").stdout
+def _commit_diff(source: Path, start: str, end: str, *, config_root=None) -> bytes:
+    args = ("diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames")
+    target = workspace.normalize_config_directory(config_root)
+    if config_root != target:
+        # Let Git rewrite only patch paths, preserving blobs, context and quoted filenames.
+        changed = workspace._git_paths(source, *args, "--name-only", "-z", start, end, "--")
+        others = sorted(name for name in changed if not name.startswith(f"{config_root}/"))
+        code = workspace._git(source, *args, "--src-prefix=a/", "--dst-prefix=b/", start, end,
+                              "--", *others).stdout if others else b""
+        configs = workspace._git(source, *args, f"--relative={config_root}", f"--src-prefix=a/{target}/",
+                                 f"--dst-prefix=b/{target}/", start, end, "--", f"{config_root}/").stdout
+        return code + configs
+    return workspace._git(source, *args, "--src-prefix=a/", "--dst-prefix=b/", start, end, "--").stdout
 
 
 def _apply_manual_replay(baseline, case, plan, comparison, modules):
@@ -245,6 +271,7 @@ def build_round(base: Path, spec: Path, output_parent: Path, *, stamp: str | Non
         baseline = root / "baseline"
         candidates = root / "candidates"
         base_manifest = workspace.copy_baseline(base, baseline, standalone=True)
+        base_manifest = workspace.migrate_config_layout(baseline, base_manifest)
         allowed = set(workspace._source_paths(base_manifest))
         results = {}
         for plan in plans:
@@ -452,7 +479,7 @@ def _write_phase(root: Path, descriptor: dict, checker: Path | None) -> None:
     if "manual_baseline" in descriptor:
         manual = descriptor["manual_baseline"]
         lines += [
-            f"`baseline/` 保留用户指定的 `{manual['candidate']}` 提交 `{manual['git_commit'][:12]}`。",
+            f"`baseline/` 源自用户指定的 `{manual['candidate']}` 提交 `{manual['git_commit'][:12]}`。",
             "独立手动采样的运行清单指向旧基线。本包只用新生成的运行、benchmark 和数值校验证据做晋级。",
             "这份 PT 在构建时已核对单 split 和对齐的连续页。手动版融合路径只写 O，校验器按此契约验证。", "",
         ]
@@ -465,7 +492,7 @@ def _write_phase(root: Path, descriptor: dict, checker: Path | None) -> None:
               "- `-p 2` 采样所有耗时下降超过 3% 的候选。",
               "- `-p 3` 采样所有通过数值校验的候选。", ""]
     lines += ["手动调优时用 `cp -a baseline candidates/my-opt`，也可以复制已有候选。",
-              "在副本中修改代码或 `config/` 并提交。运行 `bash prof.sh` 可单独采样，",
+              "在副本中修改代码或 `configs/` 并提交。运行 `bash prof.sh` 可单独采样，",
               "回到轮次根目录运行 `python3 run_round.py` 会按最新提交登记并复测。", ""]
     (root / "README.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
@@ -562,7 +589,7 @@ def _manual_source(root: Path, selection: dict, return_name: str) -> tuple[Path,
     for relative in workspace._source_paths(declared):
         committed = workspace._git(source, "show", f"{commit}:{relative}").stdout
         if workspace._regular_file(source, relative).read_bytes() != committed:
-            if relative in code or relative.startswith("config/") or relative in {"prof.sh", "prof.py"}:
+            if relative in code or workspace._config_root(relative) or relative in {"prof.sh", "prof.py"}:
                 raise ValueError(f"Cannot attribute the manual profile to the pinned source: {relative}")
             restored.append(relative)
     pt = workspace._required_file(source, declared, declared["pt_path"])
@@ -609,7 +636,7 @@ def _seal_manual_source(source: Path, destination: Path, declared: dict, commit:
     manifest = workspace._materialize(destination, {**declared, "git_commit": commit})
     workspace._git_baseline(destination, manifest)
     workspace._write(destination / workspace.MANIFEST, workspace._json_bytes(manifest))
-    return manifest
+    return workspace.migrate_config_layout(destination, manifest)
 
 
 def inspect_round(source: Path) -> dict:
@@ -670,7 +697,8 @@ def _carried_candidates(incoming, previous, ranked, plans, round_id, scratch):
         if "manual" in manifest:
             origin = {**_manual_evidence(case, previous, original), "original_git_commit": proposal,
                       "original_baseline_commit": base_head, "original_round": previous["round_id"]}
-        patch.write_bytes(_commit_diff(case, base_head, proposal))
+        folder = workspace.fixed_config_directory(base_manifest) if origin is not None else None
+        patch.write_bytes(_commit_diff(case, base_head, proposal, config_root=folder))
         detail = (f"重放手动候选 {original} 的完整改动（原提交 {proposal[:12]}）" if origin is not None else
                   workspace._git(case, "show", "-s", "--format=%B", "--encoding=UTF-8", proposal).stdout.decode().strip())
         yield Candidate(name, f"{round_id}-reuse-{name}", detail, patch, previous["case_modes"][original], proposal, origin)
@@ -681,6 +709,10 @@ def _build_integrated_baseline(incoming, previous, ranked, decisions, seed, base
     seed_commit = previous["case_commits"][ranked[0]]
     if seed_manifest["git_commit"] != seed_commit:
         raise ValueError("Preparing the integrated seed would change the measured winning commit")
+    # Only migrate after verifying the measured HEAD. The reverse control
+    # must restore this exact prepared tree, including the migrated loader.
+    seed_manifest = workspace.migrate_config_layout(seed, seed_manifest)
+    seed_commit = seed_manifest["git_commit"]
     original = incoming / "baseline"
     original_manifest, original_digest = workspace._verified(original)
     original_commit = workspace._git_baseline(original, original_manifest)
@@ -827,16 +859,21 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
             raise ValueError("checker must name a Python validation script")
         round_id = _next_round_name(manifest["pt_path"], stamp, previous)
         name = round_id
-        config_source = base / (workspace.fixed_config_directory(manifest) if native_seed else "output/configs")
+        native_configs = workspace.fixed_config_directory(manifest) if native_seed else None
         with _phase_delivery(output_parent, name, manifest["operator"]) as staged:
             baseline = staged / "baseline"
+            seed = staged.parent / "measured-winner" if merge_eligible else baseline
             if manual_evidence is not None:
                 base_manifest = _seal_manual_source(base, baseline, manifest, manual_evidence["git_commit"])
+            elif merge_eligible and native_configs != workspace.normalize_config_directory(native_configs):
+                base_manifest = workspace.copy_baseline(base, seed, standalone=True)
             else:
-                seed = staged.parent / "measured-winner" if merge_eligible else baseline
+                # A native winner keeps its complete sealed inventory. For a
+                # tuned promotion the verified run is the sole source of JSONs.
+                config_source = base / native_configs if native_seed else workspace.exported_config_directory(base)
                 base_manifest = _record_manifest(seed, prepare(
                     base, seed, tune_module=tune, fixed_module=native, frozen_configs=config_source,
-                    environment=exports,
+                    verified_configs=None if native_seed else run["effective_configs"], environment=exports,
                 ))
             control = None
             if merge_eligible:

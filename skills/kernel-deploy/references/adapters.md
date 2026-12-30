@@ -16,7 +16,7 @@
 
 ## 配置
 
-源支持 `config/<kernel>-device=<label>.json`、一级子目录的同名导出、按 kernel 与设备分组的 `config.json` 和 `configs/<kernel>/<device>/config.json`。将聚合导出转换为本推理模块实际加载的设备文件。输出只保留顶层 config 及其完整映射。保留已有设备文件的相对路径。目标已有聚合文件时同步更新其中的对应条目。聚合与设备文件内容冲突时停止合并。
+源支持 `configs/<kernel>-device=<label>.json`、一级子目录的同名导出、按 kernel 与设备分组的 `config.json` 和 `configs/<kernel>/<device>/config.json`。兼容旧根目录 `config/`。新包将聚合导出转换为推理模块实际加载的设备文件。输出只保留顶层 `config` 及其完整映射。迁移旧目标库时只更换根目录，保留设备文件的子目录、文件名和其他设备及键。目标已有聚合文件时同步更新其中的对应条目。聚合与设备文件内容冲突时停止合并。
 
 同一 kernel、设备、原始 tuple 字符串构成一条配置的身份。冲突时完整替换候选的 launch 参数，禁止拼接新旧字典。grouped stage 1 的典型推理键以 Lk、Lv、KV 分组比、页大小开头，不含 batch、context。实际 tune key 可能不同。不能据用例名区分配置。已知不相交的维度可静态排除旧用例命中，其他情况按潜在影响复测。
 

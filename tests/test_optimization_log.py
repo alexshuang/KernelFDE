@@ -83,6 +83,22 @@ class JournalTests(unittest.TestCase):
         })
         return root, baseline, suggestion
 
+    def test_legacy_exports_keep_original_paths_and_cannot_mix_with_new_exports(self):
+        case = self.workspace("legacy")
+        metadata = case / "output/profile-run.json"
+        run = json.loads(metadata.read_bytes())
+        for folder in ("config", "configs"):
+            path = f"output/{folder}/work-device=gfx938_cu72.json"
+            (case / path).parent.mkdir()
+            (case / path).write_bytes(b"{}")
+            run["effective_configs"].append({"path": path, "sha256": digest("{}")})
+            write_json(metadata, run)
+            if folder == "config":
+                self.assertEqual(journal._read_return(case)[1][path], digest("{}"))
+            else:
+                with self.assertRaisesRegex(ValueError, "Conflicting configuration directories"):
+                    journal._read_return(case)
+
     def manual_promotion(self):
         baseline, source, first, latest = (digest(name)[:40] for name in ("baseline", "copied", "first", "latest"))
         manifest = {"operator": "decode_attention", "build_sha256": digest("manual")}

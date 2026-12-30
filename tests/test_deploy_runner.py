@@ -26,7 +26,7 @@ def encode(plan):
 
 GPU = "gfx938_cu72"
 OPTIONS = {"num_warps": 1, "num_stages": 1, "BLOCK_N": 64}
-CONFIG = f"config/grouped_kernel-device={GPU}.json"
+CONFIG = f"configs/grouped_kernel-device={GPU}.json"
 
 
 def fixture(candidates=("merged",)):
@@ -53,6 +53,13 @@ def fixture(candidates=("merged",)):
 
 
 class DeployRunnerTests(unittest.TestCase):
+    def test_legacy_replay_config_and_dual_root_conflict(self):
+        path = "source/" + CONFIG.replace("configs/", "config/")
+        raw = encode({"config": {"key": OPTIONS}})
+        self.assertEqual(runner.configs(None, {path: raw}), {path: {"key": OPTIONS}})
+        with self.assertRaisesRegex(ValueError, "Conflicting configuration directories"):
+            runner.configs(None, {path: raw, f"source/configs/other-device={GPU}.json": raw})
+
     def test_median_rounds_and_boundaries(self):
         for first, extra, accept in ((101, [], True), (102, [], False), (102, [104, 105], False),
                                      (103, [103, 103], True), (103.01, [104, 104], False),

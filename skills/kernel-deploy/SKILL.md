@@ -19,6 +19,8 @@ python -B skills/kernel-deploy/scripts/deploy.py prepare SOURCE
 
 核对 RUN 的 `manifest.json`、`cases.json` 和 `verification/static.json`。检查真实推理分派及配置键、依赖、输入和输出约束。只在部署阶段解析全部匹配的 PT。生成的脚本用参数构造输入，不携带 PT、Excel、采样步号、来源注释或路径。[用例与配置适配](references/adapters.md)
 
+新候选、设备复测包和发布包统一使用 `configs/`，并同步更新推理模块的 `_CONFIG_DIR`。兼容读取旧源包和旧目标库的 `config/`。同一包的两个目录都有受管配置时停止部署，先核对来源。保留原始源包及 RUN 的 `baseline/` 快照，支持按原路径和内容回滚。
+
 ## 合并和发布
 
 - 返回 `next=publish` 时核对 `candidates/merged/`，直接执行下面的 publish。已有同名文件优先保留，缺失依赖补齐，接口冲突先解决。首次部署保留指定推理实现。

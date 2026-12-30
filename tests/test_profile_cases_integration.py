@@ -174,12 +174,26 @@ class ProfileCaseIntegrationTests(unittest.TestCase):
             templates.mkdir(parents=True)
             tools.mkdir()
             (templates / "collect_profile_artifacts.py").touch()
-            (package / "demo.py").touch()
+            # A newly installed builder must be able to consume an older extraction.
+            export = "kernel/kernel-device=gfx938_cu72.json"
+            legacy = package / "config" / export
+            legacy.parent.mkdir(parents=True)
+            winner = b'{"config":{"(1,)":{"num_warps":4}}}\n'
+            legacy.write_bytes(winner)
+            loader = f"""
+import json
+from pathlib import Path
+_CONFIG_DIR = Path(__file__).resolve().parent / "config"
+options = json.loads((_CONFIG_DIR / "{export}").read_bytes())["config"]["(1,)"]
+"""
+            (package / "demo.py").write_text(loader)
             (package / "requirements.txt").write_text("tritonx\n")
             bench = package / "bench_demo.py"
             bench.write_text(BENCH)
             (package / "tune_demo.py").write_text("""
 import os
+from demo import options
+assert options["num_warps"] == 4
 def op(tokens):
     with open(os.environ["CALLS"], "a") as calls:
         print(tokens, file=calls)
@@ -192,6 +206,7 @@ def op(tokens):
             original.write_bytes(b"recorded PT")
             subprocess.run([sys.executable, "-B", str(RENDER), "builder", str(package),
                             "--stem", "demo", "--entry", "op", "--operator", "demo.op",
+                            "--runtime", f"config/{export}",
                             "--case-source", "excel", "--env", "A=B"], check=True)
 
             bench.write_text(BENCH.replace("CUSTOM_CASES = {}",
@@ -233,7 +248,12 @@ def op(tokens):
                 pt = f"inputs/{work.name}.pt"
                 self.assertEqual(list((work / "inputs").iterdir()), [work / pt])
                 manifest = json.loads((work / "profile-manifest.json").read_bytes())
-                self.assertIn("profile-case.json", {f["path"] for f in manifest["required_files"]})
+                required = {f["path"]: f["role"] for f in manifest["required_files"]}
+                self.assertIn("profile-case.json", required)
+                self.assertEqual(required[f"configs/{export}"], "runtime")
+                self.assertFalse((work / "config").exists())
+                self.assertEqual((work / "configs" / export).read_bytes(), winner)
+                self.assertEqual((work / "demo.py").read_text(), loader.replace('/ "config"', '/ "configs"'))
                 self.assertFalse((work / "capture-only.txt").exists())
                 self.assertEqual(manifest["pt_path"], pt)
                 self.assertEqual(manifest["operator"], "demo.op")
@@ -248,8 +268,13 @@ def op(tokens):
                     self.assertEqual(tar.extractfile("output/hardware-peaks.json").read(), peaks)
                 with zipfile.ZipFile(work.with_suffix(".zip")) as bundle:
                     self.assertTrue(any(name.endswith(pt) for name in bundle.namelist()))
+                    self.assertEqual(bundle.read(f"{work.name}/configs/{export}"), winner)
+                    self.assertNotIn(f"{work.name}/config/{export}", bundle.namelist())
                     self.assertEqual(bundle.read(f"{work.name}/output/hardware-peaks.json"), peaks)
 
+            self.assertEqual((package / "demo.py").read_text(), loader)
+            self.assertFalse((package / "configs").exists())
+            self.assertEqual(legacy.read_bytes(), winner)
             failed = profile("bad")
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("invalid token count", failed.stderr)

@@ -54,7 +54,8 @@ WIDE_V_PROFILE = "grouped-wide-v"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 GIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 CASE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
-CONFIG_PATH = re.compile(r"config/(?:[^/\\:]+/)*[^/\\:]+\.json")
+CONFIG_ROOT = re.compile(r"(?:[A-Za-z_]\w*/)*?configs?(?=/|$)")
+CONFIG_PATH = re.compile(r"(?:[^/\\:]+/)+[^/\\:]+\.json")
 COVERAGE_MODES = {"native": "native", "tune": "tuned"}
 
 
@@ -466,28 +467,33 @@ def _recorded_configs(run: dict, *, required: bool = False) -> dict[str, str]:
                 or not SHA256.fullmatch(str(digest)) or name in configs):
             raise ValueError("Invalid recorded configuration path or digest")
         configs[name] = digest
+    if len({path.split("/")[1] for path in configs}) > 1:
+        raise ValueError("Conflicting configuration directories in profiling run")
     return configs
 
 
 def _manifest_configs(manifest: dict, *, required: bool = True) -> dict[str, str]:
     files = manifest.get("required_files")
     directory = manifest.get("fixed_config_dir")
-    if not isinstance(files, list) or (directory != "config" and (required or directory is not None)):
-        raise ValueError("Native case is missing its sealed config/ inventory")
+    if not isinstance(files, list) or ((required or directory is not None)
+                                       and (not isinstance(directory, str) or not CONFIG_ROOT.fullmatch(directory))):
+        raise ValueError("Native case is missing its sealed configuration inventory")
     inventory = {}
     for item in files:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             raise ValueError("Invalid manifest file inventory")
         path = item["path"]
-        if not path.startswith("config/"):
+        folder = CONFIG_ROOT.match(path)
+        if not folder:
             continue
         digest = item.get("sha256")
-        if (not CONFIG_PATH.fullmatch(path) or not SHA256.fullmatch(str(digest)) or path in inventory
+        if (folder.group() != directory or not CONFIG_PATH.fullmatch(path)
+                or not SHA256.fullmatch(str(digest)) or path in inventory
                 or item.get("role") != "runtime"):
             raise ValueError(f"Native configuration differs from the sealed inventory: {path}")
         inventory[path] = digest
     if required and not inventory:
-        raise ValueError("Candidate has no sealed config/ files")
+        raise ValueError("Candidate has no sealed configuration files")
     return inventory
 
 
@@ -883,7 +889,7 @@ def _compare_cases(before: dict, after: dict, *, final: bool, positive_only: boo
         if after["manifest"].get("parent_manifest_sha256") != old.get("manifest_sha256"):
             return _decision("pending", ["Candidate is not bound to the compared baseline manifest"])
         if before["config_inventory"] != after["config_inventory"] and not manual:
-            return _decision("pending", ["Sealed baseline and candidate config/ inventories do not match"])
+            return _decision("pending", ["Sealed baseline and candidate configuration inventories do not match"])
     try:
         rows, ratios = _timing_comparison(before["measurements"], after["measurements"])
         score = (-sum(ratio.ln() for ratio in ratios) / len(ratios)).exp()

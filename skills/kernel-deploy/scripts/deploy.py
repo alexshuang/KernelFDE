@@ -17,7 +17,7 @@ import run_deploy
 from release_files import make_patch, publish, read_files
 from release_package import (
     config_files, config_groups, dependencies, digest, identify, inventory, main_files,
-    merge_configs, validate_package, workspace,
+    merge_configs, normalize_package, snapshot_configs, validate_package, workspace,
 )
 
 
@@ -126,30 +126,27 @@ def prepare(source, *, library=None, dest=None, records=None):
     paths = [p.resolve() for p in (source, dest, records)]
     if any(p.is_relative_to(q) for i, p in enumerate(paths) for j, q in enumerate(paths) if i != j):
         raise ValueError("Source, destination and deployment records must be separate directories")
-    folder = workspace.fixed_config_directory(profile) or "config"
-    if folder == "config" and not (source / folder).exists() and (source / "configs").is_dir():
-        folder = "configs"
+    folder = workspace.fixed_config_directory(profile)
     raw, before, merged = dependencies(stem, source, dest)
     kernel, bench, tune = main_files(stem)
     incoming = config_files(source, folder)
     existing = config_files(dest)
     if not incoming:
-        raise ValueError(f"No configuration exports in {source / folder}")
-    raw.update(incoming)
+        raise ValueError(f"No configuration exports in {source / (folder or workspace.CONFIG_DIRECTORY)}")
     before.update(existing)
     # Snapshot the previous delivery's patch for rollback, never as a diff input.
     before.update(read_files(dest, [PATCH]))
     # Only copy the approved module closure. PT and profiling scripts never enter the staging trees.
     build = ADAPTERS[entry]
     clean_bench, clean_tune, initial = build(source, None, stem, entry)
-    clean = {**raw, bench: clean_bench, tune: clean_tune}
-    for name in incoming:
-        del clean[name]
+    clean = normalize_package({**raw, bench: clean_bench, tune: clean_tune})
+    raw.update(incoming)  # Keep the original paths and loader as the patch base.
     clean.update(merge_configs({}, incoming, {})[0])
     if bench in before or tune in before:
         merged[bench], merged[tune], report = build(source, dest, stem, entry)
     else:
         merged[bench], merged[tune], report = clean_bench, clean_tune, initial
+    merged = normalize_package(merged)
     configs, changes = merge_configs(existing, incoming, report["old"])
     merged.update(configs)
     reference = before.get(kernel)
@@ -158,9 +155,9 @@ def prepare(source, *, library=None, dest=None, records=None):
     merged[PATCH] = make_patch(raw, merged)
 
     review = []
-    if reference is not None and reference != raw[kernel]:
+    if reference is not None and merged[kernel] != clean[kernel]:
         review.append("推理实现不同。以目标实现为基础合并 kernel 和 host，检查调优入口、配置键及分派。")
-    if reference and tune in before and merged[tune] != clean_tune:
+    if reference and tune in before and merged[tune] != clean[tune]:
         review.append("调优脚本存在差异。保留已有功能并核对调优绑定。")
     materialized = any(Path(name).name == "config.json" for name, _ in config_groups(existing).values())
     if any(c["affects_old"] for c in changes) or (reference and (materialized or not report["old"] and changes)):
@@ -210,7 +207,7 @@ def _staged(run, info, report, candidate, *, patch_source=None):
             raise ValueError(f"Do not overwrite shared dependency {name}")
     baseline = verified(run / "baseline", info["baseline"])
     groups = validate_package(files, info["stem"], info["entry"], baseline.get(kernel), _forbidden(report))
-    for identity, (_, entries) in config_groups({k: v for k, v in baseline.items() if k.startswith("config/")}).items():
+    for identity, (_, entries) in config_groups(snapshot_configs(baseline)).items():
         if identity not in groups or entries.keys() - groups[identity][1].keys():
             raise ValueError(f"Candidate dropped existing configuration keys for {identity}")
     _list_cases(root, info["stem"], report["old"].keys() | report["new"].keys())
@@ -227,11 +224,20 @@ def _staged(run, info, report, candidate, *, patch_source=None):
     return files
 
 
-def _check_destination(info, before):
+def _check_destination(info, expected):
     dest = Path(info["dest"])
-    if read_files(dest, info["staged"]) != before or config_files(dest) != {
-            k: v for k, v in before.items() if k.startswith("config/")}:
+    names = info["baseline"].keys() | info["staged"].keys() | expected.keys()
+    if read_files(dest, names) != expected or config_files(dest) != snapshot_configs(expected):
         raise ValueError("Destination has changed. Prepare a fresh deployment.")
+
+
+def _origin(info):
+    source = Path(info["source"])
+    files = verified(source, info["origin"])
+    folder = workspace.config_directory(files)
+    if config_files(source, folder) != snapshot_configs(files):
+        raise ValueError("Source configurations changed. Prepare a fresh deployment.")
+    return files
 
 
 def pack(run, note=None):
@@ -241,8 +247,10 @@ def pack(run, note=None):
     _check_destination(info, before)
     if not report["old"] and main_files(info["stem"])[0] in before:
         raise ValueError("Restore old benchmark cases before comparing a change to an existing kernel")
-    origin = verified(Path(info["source"]), info["origin"])
-    controls = {"baseline": {k: v for k, v in before.items() if k != PATCH},
+    origin = _origin(info)
+    # The rollback snapshot stays byte-exact. Only the copy shipped for replay
+    # uses the new directory, with the loader and the same native exports.
+    controls = {"baseline": normalize_package({k: v for k, v in before.items() if k != PATCH}),
                 "source": verified(run / "source", info["source_files"])}
     candidates = ["merged"]
     routes = load(run, "routes.json") if (run / "routes.json").exists() else {}
@@ -259,13 +267,13 @@ def pack(run, note=None):
                     for seq in routes[name].values()):
                 raise ValueError(f"Specify the expected kernels for every {name} case in routes.json")
     kernel = main_files(info["stem"])[0]
-    if kernel in before and before[kernel] != controls["source"][kernel] and not note:
+    if kernel in before and controls["baseline"][kernel] != controls["source"][kernel] and not note:
         raise ValueError("Review and merge the inference changes, then describe the integration with --note")
     for prefix, tree in controls.items():
         files.update({f"{prefix}/{name}": data for name, data in tree.items()})
     plan = {key: info[key] for key in ("id", "operator", "entry", "stem")}
     plan.update(schema_version=1, old=report["old"], new=report["new"], candidates=candidates,
-                files=inventory(files), routes=routes, note=note, configs=run_deploy.configs(run, files))
+                files=inventory(files), routes=routes, note=note, configs=run_deploy.configs(None, files))
     files["deploy.json"] = encode(plan)
     info["deploy_sha256"] = digest(files["deploy.json"])
     plan_path = run / "deploy.json"
@@ -314,9 +322,9 @@ def release(run, result=None):
     files = _staged(run, info, report, name)
     if inventory(files) != hashes:
         raise ValueError("Candidate differs from verified files. Repack before publishing.")
-    verified(Path(info["source"]), info["origin"])
+    _origin(info)
     info.update(winner=name, published=hashes, patch_sha256=hashes[PATCH],
-                changed=sorted(k for k in files if files[k] != before.get(k)))
+                changed=sorted(k for k in files.keys() | before.keys() if files.get(k) != before.get(k)))
     dest = Path(info["dest"])
     _check_destination(info, before)
     publish(dest, before, files)
@@ -335,6 +343,7 @@ def rollback(run):
     dest = Path(info["dest"])
     files = verified(dest, info["published"])
     before = verified(run / "baseline", info["baseline"])
+    _check_destination(info, files)
     publish(dest, files, before)
     try:
         _record(run, info, "rolled_back", "已按部署前快照恢复受管文件及原有补丁。")

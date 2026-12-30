@@ -25,8 +25,11 @@ RUN = "profile-run.json"
 PATCH = "changes.patch"
 SAME_ROUND = "same-round"
 COMPARISON_RUN_ENV = "KERNELFDE_COMPARISON_RUN_ID"
-CONFIG_DIRECTORY = "config"
+CONFIG_DIRECTORY = "configs"
+LEGACY_CONFIG_DIRECTORY = "config"
 LEGACY_FIXED_CONFIG_DIRECTORY = "frozen_configs"
+CONFIG_DIRECTORIES = (CONFIG_DIRECTORY, LEGACY_CONFIG_DIRECTORY, LEGACY_FIXED_CONFIG_DIRECTORY)
+CONFIG_ROOT = re.compile(r"(?:[A-Za-z_]\w*/)*?(?:" + "|".join(CONFIG_DIRECTORIES) + r")(?=/|$)")
 CONFIG_EXPORT = re.compile(r"([a-zA-Z_]\w*)-device=([a-zA-Z0-9_]+)\.json", re.ASCII)
 GIT_EXCLUDES = (
     "/inputs/\n/output/\n/output_*.tar.gz\n/.output_*\n/profile-*.json\n/changes.patch\n"
@@ -110,13 +113,104 @@ def _regular_file(root, relative):
     return path
 
 
+def _config_root(path):
+    # The native loader resolves paths next to its module, including pkg.op.
+    match = CONFIG_ROOT.match(path) if path.lower().endswith(".json") else None
+    return match.group() if match else None
+
+
+def config_directory(paths):
+    """Find the one configuration root in an inventory, including legacy packages."""
+    roots = {name for path in paths if (name := _config_root(path))}
+    if len(roots) > 1:
+        raise ValueError(f"Conflicting configuration directories: {sorted(roots)}")
+    return next(iter(roots), None)
+
+
+def _check_config_roots(root):
+    """Also detect a second set of JSON files omitted from the source inventory."""
+    roots = [root / name for name in CONFIG_DIRECTORIES if (root / name).is_dir()]
+    if len(roots) > 1:
+        config_directory(path.relative_to(root).as_posix()
+                         for directory in roots for path in _directory(directory).rglob("*.json") if path.is_file())
+
+
 def fixed_config_directory(manifest):
-    if any(file["path"].startswith(f"{LEGACY_FIXED_CONFIG_DIRECTORY}/") for file in manifest["required_files"]):
-        return LEGACY_FIXED_CONFIG_DIRECTORY
+    directory = config_directory(file["path"] for file in manifest["required_files"])
     name = manifest.get("fixed_config_dir")
-    if name is not None and name != CONFIG_DIRECTORY:
+    if name is not None and (not isinstance(name, str) or not CONFIG_ROOT.fullmatch(name)
+                             or (directory is not None and name != directory)):
         raise ValueError(f"Invalid copied configuration directory: {name!r}")
-    return name
+    # Unmarked inference JSON can also accompany a tuned profiling recipe.
+    return directory if directory == LEGACY_FIXED_CONFIG_DIRECTORY else name
+
+
+def normalize_config_directory(directory):
+    if directory and directory.split("/")[-1] == LEGACY_CONFIG_DIRECTORY:
+        return directory.removesuffix(LEGACY_CONFIG_DIRECTORY) + CONFIG_DIRECTORY
+    return directory
+
+
+def normalize_config_path(path: str) -> str:
+    directory = _config_root(path)
+    if directory:
+        return normalize_config_directory(directory) + path[len(directory):]
+    return path
+
+
+def normalize_config_loader(data: bytes) -> bytes:
+    """Change only the path literal in the native loader, preserving source formatting."""
+    if b"_CONFIG_DIR" not in data:
+        return data
+    expected = ast.parse(f'Path(__file__).resolve().parent / "{LEGACY_CONFIG_DIRECTORY}"', mode="eval").body
+    lines = data.splitlines(keepends=True)
+    for node in reversed(ast.parse(data).body):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        elif isinstance(node, ast.AnnAssign):
+            target = node.target
+        else:
+            continue
+        if not isinstance(target, ast.Name) or target.id != "_CONFIG_DIR" or node.value is None:
+            continue
+        if ast.dump(node.value) != ast.dump(expected):
+            continue
+        literal = node.value.right
+        index = literal.lineno - 1
+        # AST columns count UTF-8 bytes, excluding the optional file signature.
+        offset = 3 if not index and data.startswith(b"\xef\xbb\xbf") else 0
+        start, end = literal.col_offset + offset, literal.end_col_offset + offset
+        line = lines[index]
+        if literal.end_lineno != literal.lineno or line[start:end] not in (b'"config"', b"'config'"):
+            raise ValueError("Expected a plain configuration directory literal in _CONFIG_DIR")
+        lines[index] = line[:start + 1] + CONFIG_DIRECTORY.encode("ascii") + line[end - 1:]
+    return b"".join(lines)
+
+
+def _normalize_staged_configs(root, code, runtime):
+    """Migrate paths and native loaders only inside an isolated copy."""
+    changed = set()
+    directory = config_directory(runtime)
+    if directory != normalize_config_directory(directory):
+        previous = _directory(_file_path(root, directory))
+        target = previous.with_name(CONFIG_DIRECTORY)
+        if _exists(target) or not previous.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"Conflicting configuration directories in {root}")
+        for path in snapshot_config_files(previous):
+            old = f"{directory}/{path}"
+            if old not in runtime:
+                raise ValueError(f"Unlisted configuration file: {old}")
+            changed.update((old, normalize_config_path(old)))
+        previous.rename(target)
+    for path in code:
+        if path.endswith(".py"):
+            file = _regular_file(root, path)
+            original = file.read_bytes()
+            updated = normalize_config_loader(original)
+            if original != updated:
+                file.write_bytes(updated)
+                changed.add(path)
+    return changed
 
 
 def snapshot_config_files(directory: Path) -> dict[str, bytes]:
@@ -375,6 +469,7 @@ def _materialize(root, manifest):
     _validate_identity(manifest)
     files = manifest.get("required_files")
     _validate_inventory(files, manifest.get("pt_path"), digests=False)
+    fixed_config_directory(manifest)
     records = []
     for file in sorted(files, key=lambda item: item["path"]):
         path = file["path"]
@@ -388,6 +483,7 @@ def _declared(root):
     _validate_identity(manifest)
     files = manifest.get("required_files")
     _validate_inventory(files, manifest.get("pt_path"), digests=True)
+    fixed_config_directory(manifest)
     if any(manifest.get(field) != value for field, value in _fingerprints(files, manifest.get("input_shapes")).items()):
         raise ValueError("Manifest fingerprints do not match its file list")
     if manifest.get("input_shapes") is None and any(field in manifest for field in ("input_shape_sha256", "case_sha256")):
@@ -397,6 +493,10 @@ def _declared(root):
 
 def _verified(root):
     manifest, raw_sha = _declared(root)
+    _check_config_roots(root)
+    folder = manifest.get("fixed_config_dir")
+    if folder and "/" in folder:
+        _check_config_roots(_file_path(root, folder).parent)
     for file in manifest["required_files"]:
         path = file["path"]
         if _required_sha256(root, manifest, path) != file["sha256"]:
@@ -529,8 +629,6 @@ def seal(root, *, operator, entry, pt, code, runtime, proposal=None, comparison_
                  "pt_path": pt, "required_files": files, "proposal_id": proposal,
                  "comparison_run_id": comparison_run}
     if fixed_config_dir is not None:
-        if fixed_config_dir != CONFIG_DIRECTORY:
-            raise ValueError(f"Invalid copied configuration directory: {fixed_config_dir!r}")
         inventory["fixed_config_dir"] = fixed_config_dir
     if _exists(root / MANIFEST):
         raise FileExistsError(root / MANIFEST)
@@ -643,6 +741,30 @@ def copy_baseline(base, destination, *, standalone=False):
         manifest_bytes = _json_bytes(manifest)
     _copy_workspace(base, destination, source, manifest_bytes, _git_baseline(base, source))
     return manifest
+
+
+def migrate_config_layout(root: Path, manifest: dict) -> dict:
+    """Upgrade a freshly copied baseline, recording the migration on top of its measured HEAD."""
+    if load_verified(root) != manifest:
+        raise ValueError("The staged baseline does not match the supplied manifest")
+    _git_baseline(root, manifest)
+    code = [file["path"] for file in manifest["required_files"] if file["role"] == "code"]
+    runtime = [file["path"] for file in manifest["required_files"] if file["role"] == "runtime"]
+    changed = _normalize_staged_configs(root, code, runtime)
+    if not changed:
+        return manifest
+    helper = "profile_workspace.py"
+    if helper in runtime and (root / helper).read_bytes() != Path(__file__).read_bytes():
+        shutil.copyfile(__file__, root / helper)
+        changed.add(helper)
+    files = [{**file, "path": normalize_config_path(file["path"])} for file in manifest["required_files"]]
+    updated = {**manifest, "required_files": files}
+    if "fixed_config_dir" in updated:
+        updated["fixed_config_dir"] = normalize_config_directory(updated["fixed_config_dir"])
+    actual = _materialize(root, updated)
+    actual["git_commit"] = _commit_sources(root, sorted(changed), "Migrate best configurations to configs/")
+    _write(root / MANIFEST, _json_bytes(actual), replace=True)
+    return actual
 
 
 def clone(base, destination, *, proposal, comparison_run, shared_input=False):
@@ -909,7 +1031,8 @@ def _manual_role(path, inherited):
         raise ValueError(f"Do not commit replay inputs in a manual candidate: {path}")
     if path in inherited:
         return inherited[path]
-    if parts[0] == CONFIG_DIRECTORY and path.lower().endswith(".json"):
+    directory = _config_root(path)
+    if directory and directory.split("/")[-1] in (CONFIG_DIRECTORY, LEGACY_CONFIG_DIRECTORY):
         return "runtime"
     if path.lower().endswith(".py"):
         return "code"
@@ -932,7 +1055,7 @@ def _manual_inventory(root, declared, head, *, copied=None):
                  for file in origin["required_files"] if file["role"] != "input_pt"}
     tracked = _git_paths(root, "ls-tree", "-r", "--name-only", "-z", head) - {".gitignore"}
     runtime = {file["path"] for file in declared["required_files"] if file["role"] == "runtime"
-               and not file["path"].startswith(f"{CONFIG_DIRECTORY}/")}
+               and not _config_root(file["path"])}
     if not runtime <= tracked:
         raise ValueError(f"Manual candidate is missing profiling runtime files: {sorted(runtime - tracked)}")
     return [{"path": path, "role": _manual_role(path, inherited)} for path in sorted(tracked)]
@@ -989,6 +1112,10 @@ def _prepare_manual(root, plan):
         candidate.pop("manual_replay", None)
         candidate.pop("manual_replay_mode", None)
         candidate.pop("manual_origin", None)
+        if "fixed_config_dir" in candidate:
+            candidate["fixed_config_dir"] = config_directory(file["path"] for file in files)
+            if candidate["fixed_config_dir"] is None:
+                del candidate["fixed_config_dir"]
         actual = _materialize(root, candidate)
         check_build_collision(base_manifest, actual)
         check_build_collision(manifest, actual)
@@ -1075,8 +1202,19 @@ def resume(root, run_id, tuning_mode):
     return {**result, "tuning_mode": manual_mode} if manual_mode else result
 
 
+def exported_config_directory(root):
+    """Read an older return at its recorded location without mixing snapshots."""
+    output = root / "output"
+    current = output / CONFIG_DIRECTORY
+    legacy = output / LEGACY_CONFIG_DIRECTORY
+    if _exists(legacy) and any(_directory(legacy).rglob("*.json")):
+        _check_config_roots(output)
+        return legacy
+    return current
+
+
 def _effective_configs(root):
-    directory = root / "output" / "configs"
+    directory = exported_config_directory(root)
     if not _exists(directory):
         return []
     files = []

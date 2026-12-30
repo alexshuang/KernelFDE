@@ -49,6 +49,90 @@ runpy.run_path(str(script), run_name='__main__')
 
 
 class ProfilingTemplateTests(unittest.TestCase):
+    def test_packaged_module_keeps_configs_next_to_the_loader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "original"
+            (source / "pkg/config").mkdir(parents=True)
+            (source / "inputs").mkdir()
+            (source / "inputs/op-a1.pt").write_bytes(b"pt")
+            (source / profiling.COLLECTOR).write_bytes(b"# collector\n")
+            (source / "pkg/op.py").write_bytes(b'_CONFIG_DIR = Path(__file__).resolve().parent / "config"\n')
+            (source / "pkg/tune_op.py").write_bytes(b"def op(): pass\n")
+            path = "pkg/config/work-device=gfx938_cu72.json"
+            data = b'{"config":{"(1,)":{"num_warps":4}}}'
+            (source / path).write_bytes(data)
+            fixed = root / "fixed"
+            result = profiling.prepare(source, fixed, fixed_module="pkg.op", tune_module="pkg.tune_op",
+                                       operator="op", entry="op", pt="inputs/op-a1.pt",
+                                       code=["pkg/op.py", "pkg/tune_op.py"], runtime=[path],
+                                       frozen_configs=source / "pkg/config")
+            self.assertEqual(result["fixed_config_dir"], "pkg/configs")
+            self.assertFalse((fixed / "pkg/config").exists())
+            self.assertIn(b'/ "configs"', (fixed / "pkg/op.py").read_bytes())
+            self.assertEqual((fixed / "pkg/configs/work-device=gfx938_cu72.json").read_bytes(), data)
+            self.assertEqual(workspace.load_verified(fixed), result)
+
+    def test_migrate_native_and_replace_only_with_verified_retune(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "legacy"
+            old = {
+                "work-device=gfx938_cu72.json": b'{"config":{"(1,)":{"num_warps":4},"(2,)":{"num_warps":8}}}',
+                "nested/unused-device=gfx938_cu72.json": b'{"config":{"(3,)":{"num_warps":2}}}',
+            }
+            native = b'_CONFIG_DIR = Path(__file__).resolve().parent / "config"\n'
+            files = {
+                "inputs/op-a1.pt": b"test input",
+                "case.py": native,
+                "tune_case.py": b"def op(): pass\n",
+                profiling.COLLECTOR: b"# case collector\n",
+                **{f"config/{name}": data for name, data in old.items()},
+            }
+            for name, data in files.items():
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            original = workspace.seal(
+                source, operator="op", entry="op", pt="inputs/op-a1.pt", code=["case.py", "tune_case.py"],
+                runtime=[profiling.COLLECTOR, *(f"config/{name}" for name in old)], fixed_config_dir="config",
+            )
+            options = {"fixed_module": "case", "tune_module": "tune_case"}
+            fixed = root / "fixed"
+            migrated = profiling.prepare(source, fixed, frozen_configs=source / "config", **options)
+            self.assertEqual(workspace.load_verified(source), original)
+            self.assertEqual((source / "case.py").read_bytes(), native)
+            self.assertEqual(workspace.snapshot_config_files(fixed / "configs"), old)
+            self.assertEqual(migrated["fixed_config_dir"], "configs")
+            self.assertIn(b'/ "configs"', (fixed / "case.py").read_bytes())
+            self.assertFalse((fixed / "config").exists())
+            self.assertEqual(workspace._git(fixed, "rev-parse", "HEAD^").stdout.decode().strip(),
+                             workspace._head(source))
+
+            winners = fixed / "output/configs"
+            winners.mkdir(parents=True)
+            name = "work-device=gfx938_cu72.json"
+            data = b'{"config":{"(1,)":{"num_warps":1}}}\n'
+            (winners / name).write_bytes(data)
+            verified = workspace._effective_configs(fixed)
+            promoted = root / "promoted"
+            with self.assertRaisesRegex(ValueError, "verified autotune winners"):
+                profiling.prepare(fixed, promoted, frozen_configs=winners, verified_configs=[], **options)
+            self.assertFalse(promoted.exists())
+            manifest = profiling.prepare(fixed, promoted, frozen_configs=winners, verified_configs=verified, **options)
+            self.assertEqual(workspace.snapshot_config_files(fixed / "configs"), old)
+            self.assertEqual(workspace.snapshot_config_files(promoted / "configs"), {name: data})
+            self.assertFalse((promoted / "configs/nested").exists())
+            self.assertFalse((promoted / "config").exists())
+            self.assertEqual(manifest, workspace.load_verified(promoted))
+            self.assertEqual([item["path"] for item in manifest["required_files"]
+                              if item["path"].startswith("configs/")], [f"configs/{name}"])
+            workspace._git_baseline(promoted, manifest)
+            (source / "config/unlisted.json").write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "sealed inventory"):
+                profiling.prepare(source, root / "invalid", frozen_configs=source / "config", **options)
+            self.assertFalse((root / "invalid").exists())
+
     def test_replay_mode_and_optional_benchmark(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

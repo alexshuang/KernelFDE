@@ -23,19 +23,22 @@ finally:
 
 OP = "decode_attention_fwd"
 KERNEL = "decode_attention.py"
-CONFIG = "config/grouped_kernel-device=gfx938_cu72.json"
+CONFIG = "configs/grouped_kernel-device=gfx938_cu72.json"
+LEGACY_CONFIG = CONFIG.replace("configs/", "config/")
+LOADER = b'from pathlib import Path\n_CONFIG_DIR = Path(__file__).resolve().parent / "configs"\n'
+LEGACY_LOADER = LOADER.replace(b'"configs"', b'"config"')
 INPUT = "inputs/decode_attention_fwd-001122334455.pt"
 KEY = "(8, 8, 4)"
 OPTS = {"num_warps": 1, "num_stages": 1, "BLOCK_N": 64}
 
 
-def seal(source):
+def seal(source, config=CONFIG):
     manifest = dict(schema_version=1, operator=OP, entry=OP, proposal_id=None, comparison_run_id=None,
-                    pt_path=INPUT, fixed_config_dir="config",
+                    pt_path=INPUT, fixed_config_dir=config.split("/")[0],
                     required_files=[{"path": name, "role": role} for name, role in (
                         (KERNEL, "code"), ("helper.py", "code"), (INPUT, "input_pt"),
                         ("bench_decode_attention.py", "runtime"), ("tune_decode_attention.py", "code"),
-                        (CONFIG, "runtime"))])
+                        (config, "runtime"))])
     (source / "profile-manifest.json").write_bytes(deploy.encode(deploy.workspace._materialize(source, manifest)))
 
 
@@ -72,7 +75,7 @@ class DeploymentTests(unittest.TestCase):
         self.source = self.root / "src"
         self.dest = self.root / "release" / OP
         deploy.publish(self.source, {}, {
-            KERNEL: b"from .helper import scale\ndef decode_attention_fwd(x):\n    return scale(x)\n",
+            KERNEL: LOADER + b"from .helper import scale\ndef decode_attention_fwd(x):\n    return scale(x)\n",
             "helper.py": b"def scale(x): return x\n",
             "bench_decode_attention.py": BENCH.encode(),
             "tune_decode_attention.py": TUNE.encode(),
@@ -86,7 +89,8 @@ class DeploymentTests(unittest.TestCase):
         source = deploy.verified(self.source, deploy.load(run, "manifest.json")["origin"])
         root = run / "candidates" / candidate
         change = (root / "changes.patch").read_bytes()
-        self.assertEqual(apply_patch_bytes(source, change), deploy.read_files(root, source))
+        staged = deploy.load(run, "manifest.json")["staged"].keys() - {"changes.patch"}
+        self.assertEqual(apply_patch_bytes(source, change), deploy.read_files(root, staged))
         self.assertFalse((run / "changes.patch").exists())
         self.assertFalse((run / "source.patch").exists())
         return change
@@ -124,6 +128,100 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse((self.dest / "changes.patch").exists())
         self.assertEqual((self.dest / "owner.txt").read_text(), "keep")
         self.assertEqual(deploy.load(run.parent, deploy.EVENTS)[-1]["status"], "rolled_back")
+
+    def make_legacy(self, root):
+        (root / "configs").rename(root / "config")
+        kernel = root / KERNEL
+        kernel.write_bytes(kernel.read_bytes().replace(LOADER, LEGACY_LOADER))
+
+    def test_legacy_source_migrates_loader_and_patch_without_mutating_input(self):
+        self.make_legacy(self.source)
+        seal(self.source, LEGACY_CONFIG)
+        run = deploy.prepare(self.source)
+        info = deploy.load(run, "manifest.json")
+        self.assertIn(LEGACY_CONFIG, info["origin"])
+        self.assertIn(CONFIG, info["source_files"])
+        self.assertIn(CONFIG, info["staged"])
+        change = self.assert_source_patch(run, "merged")
+        self.assertIn(LEGACY_CONFIG.encode(), change)
+        self.assertIn(CONFIG.encode(), change)
+        deploy.release(run)
+        original = deploy.verified(self.source, info["origin"])
+        self.assertIn(LEGACY_LOADER, original[KERNEL])
+        for root in (run / "source", run / "candidates/merged", self.dest):
+            self.assertIn(LOADER, (root / KERNEL).read_bytes())
+            self.assertFalse((root / "config").exists())
+            self.assertEqual(deploy.load(root, CONFIG), {"config": {KEY: OPTS}})
+        again = deploy.prepare(self.source)
+        self.assertFalse(deploy.load(again, "manifest.json")["review"])
+        deploy.release(again)
+        self.assertEqual(deploy.load(again, "manifest.json")["status"], "unchanged")
+
+    def test_legacy_target_migration_replay_and_exact_rollback(self):
+        deploy.release(deploy.prepare(self.source))
+        self.make_legacy(self.dest)
+        other = "grouped_kernel/grouped_kernel-device=gfx938_cu96.json"
+        extra = deploy.encode({"config": {"(1,)": OPTS}})
+        deploy.publish(self.dest, {}, {"config/" + other: extra})
+        previous = {KEY: dict(OPTS, num_warps=2), "(5,)": OPTS}
+        (self.dest / LEGACY_CONFIG).write_bytes(deploy.encode({"config": previous}))
+        run = deploy.prepare(self.source)
+        info = deploy.load(run, "manifest.json")
+        original = deploy.verified(self.dest, info["baseline"])
+        self.assertIn(LEGACY_CONFIG, original)
+        self.assertEqual(deploy.verified(run / "baseline", info["baseline"]), original)
+        self.assertTrue(info["review"])
+        archive = deploy.pack(run)
+        replay = self.root / "replay"
+        with ZipFile(archive) as bundle:
+            self.assertFalse(any("/config/" in n for n in bundle.namelist()))
+            for role in ("baseline", "source", "candidates/merged"):
+                self.assertIn(LOADER, bundle.read(f"{role}/{KERNEL}"))
+            bundle.extractall(replay)
+        plan = deploy.load(run, "deploy.json")
+        deploy.run_deploy._verify(replay, plan)
+        self.assertEqual(plan["configs"][f"baseline/{CONFIG}"], previous)
+        self.assertEqual(deploy.verified(run / "baseline", info["baseline"]), original)
+        deploy.release(run, evidence(run))
+        self.assertFalse((self.dest / "config").exists())
+        self.assertIn(LOADER, (self.dest / KERNEL).read_bytes())
+        self.assertEqual(deploy.load(self.dest, CONFIG)["config"], {KEY: OPTS, "(5,)": OPTS})
+        self.assertEqual((self.dest / "configs" / other).read_bytes(), extra)
+        self.assertIn(LEGACY_CONFIG, deploy.load(run, "manifest.json")["changed"])
+        drift = self.dest / "configs/another-device=gfx938_cu72.json"
+        drift.write_bytes(extra)
+        with self.assertRaisesRegex(ValueError, "Destination has changed"):
+            deploy.rollback(run)
+        drift.unlink()
+        deploy.rollback(run)
+        self.assertEqual(deploy.verified(self.dest, info["baseline"]), original)
+        self.assertFalse((self.dest / "configs").exists())
+
+    def test_dual_roots_drift_and_candidate_loader_guard(self):
+        raw = (self.source / CONFIG).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Conflicting configuration directories"):
+            package.merge_configs({}, {CONFIG: raw, "config/other-device=gfx938_cu96.json": raw}, {})
+        deploy.publish(self.source, {}, {LEGACY_CONFIG: raw})
+        with self.assertRaises(ValueError):
+            deploy.prepare(self.source)
+        (self.source / LEGACY_CONFIG).unlink()
+        run = deploy.prepare(self.source)
+        candidate = run / "candidates/merged" / KERNEL
+        code = candidate.read_bytes()
+        candidate.write_bytes(code.replace(LOADER, LEGACY_LOADER))
+        with self.assertRaisesRegex(ValueError, "loader"):
+            deploy.pack(run)
+        candidate.write_bytes(code)
+        deploy.release(run)
+        self.make_legacy(self.dest)
+        run = deploy.prepare(self.source)
+        self.assertFalse(deploy.load(run, "manifest.json")["review"])
+        deploy.publish(self.dest, {}, {"configs/other-device=gfx938_cu96.json": raw})
+        with self.assertRaises(ValueError):
+            deploy.prepare(self.source)
+        with self.assertRaises(ValueError):
+            deploy.release(run)
+        self.assertIn(LEGACY_LOADER, (self.dest / KERNEL).read_bytes())
 
     def test_new_case_shared_config_and_dependency_conflict(self):
         deploy.release(deploy.prepare(self.source))
@@ -247,7 +345,8 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(json.loads(files[CONFIG]), {"config": direct["config"]})
             more = {CONFIG: deploy.encode({"config": {"(42,)": OPTS}})}
             merged, _ = package.merge_configs({name: deploy.encode(obj)}, more, {})
-            self.assertEqual(set(json.loads(merged[name])), {"config"})
+            mirror = name.replace("config/", "configs/", 1)
+            self.assertEqual(set(json.loads(merged[mirror])), {"config"})
             self.assertEqual(set(json.loads(merged[CONFIG])["config"]), {KEY, "(42,)"})
             self.assertEqual(package.merge_configs(merged, more, {}), (merged, []))
         other = {"old": {"Lk": 8, "Lv": 8, "q_heads": 4, "kv_heads": 1, "page_size": 4}}

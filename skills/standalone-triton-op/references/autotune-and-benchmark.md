@@ -2,7 +2,9 @@
 
 ## 推理用配置文件
 
-配置文件命名为 `<kernel>-device=<label>.json`，可位于同目录的 `config/` 或 Hcutune 导出的 `config/<kernel>/`。设备标签示例为 `gfx938_cu72`。在无参 `get_gpu_label()` 首次调用前选定当前设备，例如 bench CLI 的 `--device`。标签由 Triton target 的 `arch` 与 PyTorch 的 `multi_processor_count` 组成，结果在进程中缓存。
+推理模块定义 `_CONFIG_DIR = Path(__file__).resolve().parent / "configs"`。读取 `configs/<kernel>-device=<label>.json` 和 Hcutune 导出的 `configs/<kernel>/<kernel>-device=<label>.json`。新包的导出命令、README 和加载代码统一使用 `configs/`。旧包的 `config/` 仅用于迁移输入，见 [profiling 工作目录](profile-workspace.md)。
+
+设备标签示例为 `gfx938_cu72`。在无参 `get_gpu_label()` 首次调用前选定当前设备，例如 bench CLI 的 `--device`。标签由 Triton target 的 `arch` 与 PyTorch 的 `multi_processor_count` 组成，结果在进程中缓存。
 
 在 import 时从文件名解析 kernel 和 device label，直接缓存 JSON 的 `config` 字段。使用完整未上提的导出文件。`key`、`timings` 和 `paths` 作为导出记录保留。修改文件后通过新进程重新加载。
 
@@ -69,8 +71,8 @@ python SKILL_DIR/scripts/verify_extraction.py \
 TRITON_HCUTUNE=1 python tune_decode_attention.py --cases step_128
 DEVICE_LABEL="$(python -c 'from decode_attention import get_gpu_label; print(get_gpu_label())')"
 opt_config_cli show
-opt_config_cli export -k _fwd_grouped_kernel_stage1 --device "$DEVICE_LABEL" -o config
-opt_config_cli export -k _fwd_kernel_stage2 --device "$DEVICE_LABEL" -o config
+opt_config_cli export -k _fwd_grouped_kernel_stage1 --device "$DEVICE_LABEL" -o configs
+opt_config_cli export -k _fwd_kernel_stage2 --device "$DEVICE_LABEL" -o configs
 python bench_decode_attention.py --cases step_1 step_128 step_299
 ```
 
