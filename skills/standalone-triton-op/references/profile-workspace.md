@@ -6,6 +6,8 @@
 
 在构建器实际复制每个文件时记录目标相对路径。将参与算子执行的模块登记为 `--code`，包括 Python 分派、tune 中实际调用的 launcher 以及本地 JIT 依赖。把脚本、benchmark 与参考实现、依赖声明和运行所需的输入配置登记为 `--runtime`。源码参与执行也同时提供参考时登记一次。将 `profile-case.json` 作为运行配置登记以保留用例来源。单独登记唯一复制或采集的 `.pt`。`output/`、`perf_out/`、历史输出和 cache 属于运行产物，运行文件清单仅登记运行的输入。
 
+需要携带离线配置时，用 `--runtime configs/<kernel>-device=<label>.json` 逐个登记，可保留 `<kernel>/` 子目录。若从旧提取包构建，按源文件实际路径登记 `config/` 下的 JSON。新版 `prof_<stem>.py` 在新工作区将这些文件复制到 `configs/`，同步更新推理模块的 `_CONFIG_DIR` 与清单路径，保留原文件名和内容。不要混合登记两个目录的配置。原提取包的推理模块和配置保持不变。
+
 构建器在启动 `bash prof.sh` 前根据实际文件列表调用 `profile_workspace.seal`。以下命令展示等价的手工登记方式。
 
 ```bash

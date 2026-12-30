@@ -214,3 +214,15 @@ def publish(root: Path, before: dict[str, bytes], after: dict[str, bytes]) -> No
             except OSError:
                 pass  # Keep any unrelated files created during the deployment.
         raise
+    # Only remove empty ancestors of deleted files, after backup cleanup.
+    # Directory migrations and rollback must not leave obsolete roots behind.
+    for name in before.keys() - after.keys():
+        for parent in Path(name).parents:
+            if not parent.parts:
+                break
+            directory = root / parent
+            try:
+                if _directory(directory):
+                    directory.rmdir()
+            except (OSError, ValueError):
+                break  # Nonempty or no longer a real directory. Leave it alone.

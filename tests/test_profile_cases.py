@@ -113,6 +113,24 @@ class ProfileBuilderTests(unittest.TestCase):
         self.assertEqual(copied.read_bytes(), original)
         self.assertFalse(list((self.root / "profiling_dir").iterdir()))
 
+    def test_preserves_current_config_paths_and_rejects_mixed_inputs(self):
+        name = "kernel-device=gfx938_cu72.json"
+        config_path = f"configs/{name}"
+        (self.package / "configs").mkdir()
+        (self.package / config_path).write_bytes(b'{"config": {}}')
+        code = b'_CONFIG_DIR = Path(__file__).resolve().parent / "configs"\n'
+        (self.package / "demo.py").write_bytes(code)
+        config = self.install("synthetic", runtime=[config_path])
+        work = self.root / "work"
+        with patch.object(prof, "ROOT", self.package), patch.object(prof, "TEMPLATES", self.templates):
+            self.assertEqual(prof._copy_files(work, config), config)
+            self.assertEqual((work / "demo.py").read_bytes(), code)
+            self.assertEqual((work / config_path).read_bytes(), b'{"config": {}}')
+        (self.package / "config").mkdir()
+        (self.package / "config" / name).touch()
+        with self.assertRaisesRegex(ValueError, "Conflicting configuration directories"):
+            self.install("synthetic", replace=True, runtime=[config_path, f"config/{name}"])
+
     def test_reject_ambiguous_or_incomplete_bindings_and_sealed_updates(self):
         self.bindings()
         records = json.loads(self.report.read_bytes())["selected_cases"]

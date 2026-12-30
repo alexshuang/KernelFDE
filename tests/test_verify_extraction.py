@@ -58,6 +58,14 @@ class VerifyExtractionTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertIn("Body changed without an applicable allowance: kernel", report["errors"])
 
+    def test_checks_the_inference_loader_without_renaming_json_keys(self):
+        loader = '_CONFIG_DIR = Path(__file__).resolve().parent / "config"\n'
+        exported = 'options = document["config"]\n'
+        report = self.verify(SOURCE + loader + exported, 1)
+        self.assertIn("configs/", report["errors"][0])
+        self.verify(SOURCE + loader.replace('"config"', '"configs"') + exported, 0)
+        self.verify(SOURCE + loader + exported, 0, "--diff-only")
+
     def test_diff_only_emits_a_portable_patch(self):
         report = self.verify(SOURCE.replace("return x + 1", "return x + 2").replace("\n", "\r\n"),
                              0, "--diff-only")

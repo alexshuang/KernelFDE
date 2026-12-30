@@ -28,7 +28,7 @@ class ProfileWorkspaceTests(unittest.TestCase):
             "inputs/case.pt": b"\x00\xfe\x03",
             "prof.sh": b"#!/bin/bash\npython prof.py\n",
             "prof.py": b"from wrapper import GRID\n",
-            "config/fixed.json": b'{"num_warps":4}\n',
+            "configs/fixed.json": b'{"num_warps":4}\n',
         }
         for name, data in self.files.items():
             file = self.base / name
@@ -36,7 +36,7 @@ class ProfileWorkspaceTests(unittest.TestCase):
             file.write_bytes(data)
         self.options = {"operator": "test-op", "entry": "run", "pt": "inputs/case.pt",
                         "code": ["wrapper.py", "kernels/stage one.py"],
-                        "runtime": ["prof.sh", "prof.py", "config/fixed.json"]}
+                        "runtime": ["prof.sh", "prof.py", "configs/fixed.json"]}
         self.candidate = self.root / "candidate"
         self.archive = self.root / "candidate.zip"
 
@@ -44,6 +44,60 @@ class ProfileWorkspaceTests(unittest.TestCase):
         base_manifest = workspace.seal(self.base, **self.options)
         workspace.clone(self.base, self.candidate, proposal="baseline/S01", comparison_run="original-run")
         return base_manifest
+
+    def test_normalize_config_loader_only_changes_native_directory_literal(self):
+        source = (
+            b"\xef\xbb\xbf_CONFIG_DIR = Path(__file__).resolve().parent / 'config'  # config\r\n"
+            b'OTHER = Path(__file__).resolve().parent / "config"\r\n'
+            b'key = data["config"]\r\n'
+            b'example = """_CONFIG_DIR = Path(__file__).resolve().parent / "config" """\r\n'
+        )
+        updated = workspace.normalize_config_loader(source)
+        self.assertEqual(updated, source.replace(b"'config'", b"'configs'"))
+        self.assertEqual(workspace.normalize_config_loader(updated), updated)
+        self.assertEqual(workspace.normalize_config_path("config/sub/config.json"), "configs/sub/config.json")
+        self.assertEqual(workspace.normalize_config_path("config/module.py"), "config/module.py")
+
+    def test_config_inventory_distinguishes_fixed_and_ordinary_exports(self):
+        def inventory(*roots):
+            return {"required_files": [{"path": f"{name}/config.json"} for name in roots]}
+
+        for root in ("config", "configs"):
+            self.assertIsNone(workspace.fixed_config_directory(inventory(root)))
+            self.assertEqual(workspace.fixed_config_directory(dict(inventory(root), fixed_config_dir=root)), root)
+        self.assertEqual(workspace.fixed_config_directory(inventory("frozen_configs")), "frozen_configs")
+        with self.assertRaisesRegex(ValueError, "Conflicting configuration directories"):
+            workspace.fixed_config_directory(inventory("config", "configs"))
+        with self.assertRaisesRegex(ValueError, "Invalid copied configuration directory"):
+            workspace.fixed_config_directory(dict(inventory("configs"), fixed_config_dir="config"))
+        (self.base / "config").mkdir()
+        (self.base / "config/README").write_bytes(b"Unrelated to tuning")
+        workspace._check_config_roots(self.base)
+        (self.base / "config/obsolete.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "Conflicting configuration directories"):
+            workspace._check_config_roots(self.base)
+
+    def test_migration_keeps_old_seal_and_records_new_commit(self):
+        (self.base / "configs").rename(self.base / "config")
+        source = b'_CONFIG_DIR = Path(__file__).resolve().parent / "config"\n'
+        (self.base / "wrapper.py").write_bytes(source)
+        (self.base / "profile_workspace.py").write_bytes(b"# old helper\n")
+        self.options["runtime"] = ["prof.sh", "prof.py", "config/fixed.json", "profile_workspace.py"]
+        old = workspace.seal(self.base, **self.options, fixed_config_dir="config")
+        copied = workspace.copy_baseline(self.base, self.candidate, standalone=True)
+        migrated = workspace.migrate_config_layout(self.candidate, copied)
+        self.assertEqual(workspace.load_verified(self.base), old)
+        self.assertEqual(workspace.load_verified(self.candidate), migrated)
+        self.assertEqual((self.base / "wrapper.py").read_bytes(), source)
+        self.assertIn(b'/ "configs"', (self.candidate / "wrapper.py").read_bytes())
+        self.assertNotEqual(old["code_sha256"], migrated["code_sha256"])
+        self.assertEqual(migrated["fixed_config_dir"], "configs")
+        self.assertFalse((self.candidate / "config").exists())
+        self.assertEqual((self.candidate / "configs/fixed.json").read_bytes(), self.files["configs/fixed.json"])
+        self.assertEqual((self.candidate / "profile_workspace.py").read_bytes(), Path(workspace.__file__).read_bytes())
+        self.assertEqual(workspace._git(self.candidate, "rev-parse", "HEAD^").stdout.decode().strip(),
+                         workspace._head(self.base))
+        self.assertEqual(workspace.migrate_config_layout(self.candidate, migrated), migrated)
 
     def test_build_digest_uses_code_and_pt_bytes(self):
         manifest = workspace.seal(self.base, **self.options)
@@ -144,7 +198,7 @@ class ProfileWorkspaceTests(unittest.TestCase):
 
     def test_config_only_build_id_stays_the_same(self):
         base_manifest = self.clone()
-        (self.candidate / "config/fixed.json").write_bytes(b'{"num_warps":1}\n')
+        (self.candidate / "configs/fixed.json").write_bytes(b'{"num_warps":1}\n')
         edited = workspace.package(self.base, self.candidate, self.archive)
         self.assertEqual(edited["build_sha256"], base_manifest["build_sha256"])
         self.assertIn(b"num_warps", (self.candidate / workspace.PATCH).read_bytes())
@@ -156,7 +210,7 @@ class ProfileWorkspaceTests(unittest.TestCase):
         (baseline / "prof.py").write_bytes(b"from wrapper import run as target\n")
         (baseline / "tune_wrapper.py").write_bytes(b"def run():\n    return 1\n")
         self.options["code"].append("tune_wrapper.py")
-        base_manifest = workspace.seal(baseline, **self.options, fixed_config_dir="config")
+        base_manifest = workspace.seal(baseline, **self.options, fixed_config_dir="configs")
         base_head = workspace._head(baseline)
         ai = round_root / "candidates" / "ai"
         workspace.clone(baseline, ai, proposal="planned", comparison_run="same-round")
@@ -174,9 +228,9 @@ class ProfileWorkspaceTests(unittest.TestCase):
             workspace.begin(manual)
         self.assertEqual(json.loads((manual / workspace.MANIFEST).read_bytes()), ai_manifest)
         (manual / "extra.py").write_bytes(b"VALUE = 3\n")
-        (manual / "config/fixed.json").write_bytes(b'{"num_warps":1}\n')
+        (manual / "configs/fixed.json").write_bytes(b'{"num_warps":1}\n')
         first = workspace._commit_sources(manual, ["prof.py", "extra.py"], "Switch to autotuned replay")
-        latest = workspace._commit_sources(manual, ["config/fixed.json"], "Tune configuration\n\nCase-specific notes")
+        latest = workspace._commit_sources(manual, ["configs/fixed.json"], "Tune configuration\n\nCase-specific notes")
 
         run = workspace.begin(manual)
         self.assertEqual(run["tuning_mode"], "tuned")
@@ -189,7 +243,7 @@ class ProfileWorkspaceTests(unittest.TestCase):
         })
         roles = {file["path"]: file["role"] for file in resealed["required_files"]}
         self.assertEqual(roles["extra.py"], "code")
-        self.assertEqual(roles["config/fixed.json"], "runtime")
+        self.assertEqual(roles["configs/fixed.json"], "runtime")
         changes = (manual / workspace.PATCH).read_bytes()
         self.assertEqual(resealed["changes_patch_sha256"], hashlib.sha256(changes).hexdigest())
         self.assertEqual(changes, workspace._git(
@@ -213,7 +267,7 @@ class ProfileWorkspaceTests(unittest.TestCase):
         baseline = round_root / "baseline"
         shutil.copytree(self.base, baseline)
         (baseline / "prof.py").write_bytes(b"from wrapper import run as target\n")
-        base_manifest = workspace.seal(baseline, **self.options, fixed_config_dir="config")
+        base_manifest = workspace.seal(baseline, **self.options, fixed_config_dir="configs")
         base_head = workspace._head(baseline)
         candidate = round_root / "candidates" / "manual"
         shutil.copytree(baseline, candidate)

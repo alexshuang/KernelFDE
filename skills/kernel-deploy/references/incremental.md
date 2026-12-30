@@ -22,7 +22,9 @@
 
 ## 复测和裁决
 
-执行 pack，说明实际合并内容和限制。将生成的 ZIP 解压到独立目录，在 HCU 上用配置所对应的设备运行 `python3 run_deploy.py --device cuda:0`。需要匹配的 PyTorch、Triton 和 benchmark 运行依赖。回传包即使在失败时也会尽量生成。
+执行 pack，说明实际合并内容和限制。复测 ZIP 中的 baseline 副本将旧目录和原生加载路径一起迁移到 `configs/`，保留部署前的配置内容。RUN 下用于回滚的 baseline 快照仍保留原路径和原始字节。将生成的 ZIP 解压到独立目录，在 HCU 上用配置所对应的设备运行 `python3 run_deploy.py --device cuda:0`。需要匹配的 PyTorch、Triton 和 benchmark 运行依赖。回传包即使在失败时也会尽量生成。
+
+如果旧版 RUN 中待发布候选仍使用 `config/`，从原始源包重新 prepare。目录和加载路径会影响文件摘要，不能沿用旧候选的复测结果。
 
 - 每个候选对旧用例比较 baseline，对新用例比较 source。重叠用例同时满足两边的门槛。统一 seed 和输入，独立加载模块，以原生入口对照参考实现，逐行校验输出和实际配置及派发。数值检查与计时分开。
 - CUDA Graph 预热 25 ms、计时 100 ms，交替测三轮。以逐轮 P50 的中位数之比计算耗时变化，增加 2% 至 4% 时追加两轮并重新计算。逐项耗时增加最多 3%。任一用例不达标，该候选失败。优先 merged，其次 dispatched。

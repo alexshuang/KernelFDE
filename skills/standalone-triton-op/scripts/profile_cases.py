@@ -122,12 +122,15 @@ def _prepare_input(root, config, name, spec, is_default):
 
 
 def _copy_files(root, config):
+    """Migrate legacy extraction inputs only in the new profiling workspace."""
     for source, files in ((ROOT, config["code"] + config["runtime"]), (TEMPLATES, config["templates"])):
         for relative in files:
             workspace._required_parts(relative)
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(workspace._regular_file(source, relative), target)
+    workspace._normalize_staged_configs(root, config["code"], config["runtime"])
+    return {**config, "runtime": [workspace.normalize_config_path(path) for path in config["runtime"]]}
 
 
 def _profile(root, config, pt, case):
@@ -160,7 +163,7 @@ def build(parent, config, name, spec, is_default):
     parent.mkdir(parents=True, exist_ok=True)
     with workspace._stage_candidate(parent) as stage:
         work = stage / "work"
-        _copy_files(work, config)
+        config = _copy_files(work, config)
         pt = _prepare_input(work, config, name, spec, is_default)
         destination = parent / pt.stem
         archive = parent / f"{pt.stem}.zip"

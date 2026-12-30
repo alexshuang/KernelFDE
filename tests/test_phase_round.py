@@ -22,6 +22,8 @@ import run_round
 
 CONFIG_NAME = "work-device=gfx938_cu72.json"
 ORDINARY_CONFIG = "config/inference-device=gfx938_cu72.json"
+OLD_FALLBACK = "configs/old/old-device=gfx938_cu72.json"
+NEW_FALLBACK = "configs/new/new-device=gfx938_cu72.json"
 
 
 class PhaseRoundTests(unittest.TestCase):
@@ -57,8 +59,8 @@ class PhaseRoundTests(unittest.TestCase):
     @staticmethod
     def config_hits(case, *, module, device, environment):
         if case.name == "missing":
-            raise ValueError("work on gfx938_cu72 has no key (2,) in config/" + CONFIG_NAME)
-        relative = f"config/{CONFIG_NAME}"
+            raise ValueError("work on gfx938_cu72 has no key (2,) in configs/" + CONFIG_NAME)
+        relative = f"configs/{CONFIG_NAME}"
         return [{"kernel": "work", "key": "(1,)", "path": relative, "device": "gfx938_cu72",
                  "sha256": workspace._file_sha256(case / relative)}]
 
@@ -73,6 +75,9 @@ class PhaseRoundTests(unittest.TestCase):
             tuned_code = (case / "tune_example.py").read_text(encoding="utf-8")
             options = {"num_warps": 2 if "num_warps=2" in tuned_code else 4}
             (configs / CONFIG_NAME).write_text(json.dumps({"config": {"(1,)": options}}))
+            fallback = output / (NEW_FALLBACK if "num_warps=2" in tuned_code else OLD_FALLBACK)
+            fallback.parent.mkdir()
+            fallback.write_bytes((configs / CONFIG_NAME).read_bytes())
         token = workspace.begin(case)
         observed = {"device": {"arch": "gfx938", "compute_units": 72}, "runtime": {"triton": "test"},
                     "extra": {"tuning_mode": "tuned" if tuned else "native"}}
@@ -163,10 +168,11 @@ class PhaseRoundTests(unittest.TestCase):
             self.assertEqual(sum(name.endswith("/prof.py") for name in members), 7)
             self.assertFalse(any("full_opts" in name or "check_config_hits.py" in name for name in members))
             root = Path(build["directory"]).name
+            self.assertFalse(any("/config/" in name for name in members))
             captured = (self.source / "output/configs" / CONFIG_NAME).read_bytes()
             for case in ("baseline", "candidates/just-over", "candidates/faster", "candidates/exact",
                          "candidates/slight", "candidates/failed", "candidates/retune"):
-                self.assertEqual(delivery.read(f"{root}/{case}/config/{CONFIG_NAME}"), captured)
+                self.assertEqual(delivery.read(f"{root}/{case}/configs/{CONFIG_NAME}"), captured)
             self.assertIn(b"from example import", delivery.read(f"{root}/candidates/faster/prof.py"))
             self.assertIn(b"from tune_example import", delivery.read(f"{root}/candidates/retune/prof.py"))
         returned, profiled = self.returned(build, {
@@ -198,8 +204,26 @@ class PhaseRoundTests(unittest.TestCase):
         })
         self.assertEqual((new / "baseline/example.py").read_bytes(), (old / "example.py").read_bytes())
         self.assertEqual((new / "baseline/tune_example.py").read_bytes(), (old / "tune_example.py").read_bytes())
-        self.assertEqual((new / "baseline/config" / CONFIG_NAME).read_bytes(),
+        self.assertEqual((new / "baseline/configs" / CONFIG_NAME).read_bytes(),
                          (old / "output/configs" / CONFIG_NAME).read_bytes())
+        self.assertTrue((old / OLD_FALLBACK).is_file())
+        expected = {f"configs/{CONFIG_NAME}", NEW_FALLBACK}
+        with ZipFile(following["archive"]) as delivery:
+            for case in ("baseline", "candidates/faster", "candidates/just-over", "candidates/next"):
+                folder = new / case
+                self.assertFalse((folder / "config").exists())
+                self.assertFalse((folder / "configs/old").exists())
+                manifest = workspace.load_verified(folder)
+                self.assertEqual(manifest["fixed_config_dir"], "configs")
+                self.assertEqual({p for p in workspace._source_paths(manifest) if p.startswith("configs/")}, expected)
+                self.assertEqual(workspace._git_paths(folder, "ls-tree", "-r", "--name-only", "-z", "HEAD",
+                                                      "--", "config", "configs"), expected)
+                prefix = f"{new.name}/{case}/"
+                self.assertEqual({p.removeprefix(prefix) for p in delivery.namelist()
+                                  if p.startswith((prefix + "config/", prefix + "configs/"))
+                                  and not p.endswith("/")}, expected)
+                for key in expected:
+                    self.assertEqual(delivery.read(prefix + key), (old / "output" / key).read_bytes())
         self.assertIn("from example import", (new / "baseline/prof.py").read_text())
         self.assertIn("return 2", (new / "candidates/faster/example.py").read_text())
         self.assertIn("return 5", (new / "candidates/just-over/example.py").read_text())
@@ -226,7 +250,7 @@ class PhaseRoundTests(unittest.TestCase):
         shutil.copytree(baseline, replayed)
 
         origin = workspace._head(automatic)
-        config = f"config/{CONFIG_NAME}"
+        config = f"configs/{CONFIG_NAME}"
         options = {"config": {"(1,)": {"num_warps": 8}}}
         (winning / config).write_text(json.dumps(options), encoding="utf-8")
         first = workspace._commit_sources(winning, [config], "Test eight warps\n\nKeep shape and input fixed.")
@@ -236,7 +260,7 @@ class PhaseRoundTests(unittest.TestCase):
                        "revert", "--no-edit", trial)
         head = workspace._head(winning)
 
-        extra = "config/extra-device=gfx938_cu72.json"
+        extra = "configs/extra-device=gfx938_cu72.json"
         (replayed / extra).write_text(json.dumps(options), encoding="utf-8")
         (replayed / "helper.py").write_bytes(b"READ_WIDTH = 4\n")
         carried_head = workspace._commit_sources(replayed, [extra, "helper.py"], "Record alternative launch config")
@@ -262,6 +286,7 @@ class PhaseRoundTests(unittest.TestCase):
         new = Path(following["directory"])
         self.assertEqual(following["promotion"]["git_commit"], head)
         self.assertEqual(json.loads((new / "baseline" / config).read_bytes()), options)
+        self.assertEqual((new / "baseline" / OLD_FALLBACK).read_bytes(), (winning / OLD_FALLBACK).read_bytes())
         self.assertIn(b"return 2", (new / "baseline/example.py").read_bytes())
         replay = new / "candidates/manual-other"
         self.assertEqual((replay / "helper.py").read_bytes(), b"READ_WIDTH = 4\n")
@@ -342,13 +367,24 @@ class PhaseRoundTests(unittest.TestCase):
         self.assertFalse((baseline / "output/xprof-arguments.txt").exists())
 
     def test_reuses_old_baseline_when_no_candidate_exceeds_threshold(self):
+        # An older profiling return recorded the singular export path in its run metadata.
+        output = self.source / "output"
+        (output / "configs").rename(output / "config")
+        run = json.loads((output / "profile-run.json").read_bytes())
+        for item in run["effective_configs"]:
+            item["path"] = item["path"].replace("output/configs/", "output/config/")
+        workspace._write(output / "profile-run.json", workspace._json_bytes(run), replace=True)
         self.write_spec(self.source, [("first", 2), ("second", 3)])
         build = build_next_round(self.source, self.spec, self.out, stamp="20261209130000")
+        self.assertEqual((Path(build["directory"]) / "baseline/configs" / CONFIG_NAME).read_bytes(),
+                         (output / "config" / CONFIG_NAME).read_bytes())
         returned, profiled = self.returned(build, {"baseline": 100, "first": 97, "second": None})
         self.assertEqual(profiled, [])
         self.assertEqual(inspect_round(returned)["baseline"], "baseline")
         following = build_next_round(returned, self.spec, self.out, stamp="20261209140000")
         self.assertIsNone(following["promotion"])
+        self.assertEqual((Path(following["directory"]) / "baseline" / OLD_FALLBACK).read_bytes(),
+                         (Path(build["directory"]) / "baseline" / OLD_FALLBACK).read_bytes())
         self.assertFalse((self.out / "优化日志.md").exists())
 
     def test_conflicting_carried_patch_stays_out_of_baseline(self):

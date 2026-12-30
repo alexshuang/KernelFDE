@@ -21,7 +21,7 @@ from urllib.parse import quote
 WORKSPACE_TOOLS = Path(__file__).resolve().parents[2] / "standalone-triton-op" / "scripts"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(WORKSPACE_TOOLS))
-from profile_workspace import SAME_ROUND, load_verified
+from profile_workspace import SAME_ROUND, config_directory, load_verified
 import peak_analysis
 
 
@@ -676,9 +676,10 @@ def _read_return(root: Path) -> tuple[dict, dict[str, str]]:
     for item in effective_configs:
         config = _object(item, "effective configuration")
         path = _required_text(config.get("path"), "effective configuration path")
-        if not path.startswith("output/configs/") or not path.endswith(".json") or path in configs:
+        if not path.startswith(("output/configs/", "output/config/")) or not path.endswith(".json") or path in configs:
             raise ValueError(f"Invalid effective configuration path: {path}")
         configs[path] = _require_digest(config.get("sha256"), path)
+    config_directory(path.removeprefix("output/") for path in configs)
     artifact_digests = {path: _sha256(_artifact(root, path)) for path in sorted(paths | configs.keys())}
     if any(artifact_digests[path] != digest for path, digest in configs.items()):
         raise ValueError("Effective configuration differs from the stamped profiling run")

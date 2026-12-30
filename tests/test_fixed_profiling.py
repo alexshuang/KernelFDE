@@ -198,7 +198,7 @@ class FixedProfilingTests(unittest.TestCase):
         paths = []
         for kernel, key, values in ((GROUPED_KERNEL, GROUPED_KEY, GROUPED_OPTIONS if options is None else options),
                                      (REDUCE_KERNEL, REDUCE_KEY, reduce_options)):
-            relative = Path("config") / (kernel if nested else "") / f"{kernel}-device={LABEL}.json"
+            relative = Path("configs") / (kernel if nested else "") / f"{kernel}-device={LABEL}.json"
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"config": {key: values}, "path": {key: "/old/cache"}}), encoding="utf-8")
@@ -314,14 +314,14 @@ class FixedProfilingTests(unittest.TestCase):
         self.assertIn("from direct_case import op", fixed_replay)
         self.assertNotIn("record_configured_replay", fixed_replay)
         self.assertNotIn("fixed_profile", fixed_replay)
-        self.assertEqual((fixed / "config" / config.name).read_bytes(), config.read_bytes())
+        self.assertEqual((fixed / "configs" / config.name).read_bytes(), config.read_bytes())
         self.assertFalse((fixed / "fixed_profile.py").exists())
 
         tuned = self.root / "tuned"
         profiling.prepare(fixed, tuned, tune_module="tune_case", full_capture=True)
         self.assertIn("from tune_case import op", (tuned / "prof.py").read_text(encoding="utf-8"))
-        self.assertFalse((tuned / "config").exists())
-        self.assertEqual((fixed / "config" / config.name).read_bytes(), config.read_bytes())
+        self.assertFalse((tuned / "configs").exists())
+        self.assertEqual((fixed / "configs" / config.name).read_bytes(), config.read_bytes())
 
 
 if __name__ == "__main__":

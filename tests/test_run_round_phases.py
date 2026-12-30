@@ -53,7 +53,7 @@ class PhasedRoundTests(unittest.TestCase):
         required = []
         metadata = {}
         if pinned or with_inference_config:
-            config_directory = "frozen_configs" if legacy else "config"
+            config_directory = "frozen_configs" if legacy else "configs"
             path_config = f"{config_directory}/{CONFIG_NAME}"
             config_sha = write_json(path / path_config, {"config": {CONFIG_KEY: CONFIG}})
             required.append({"path": path_config, "sha256": config_sha, "role": "runtime"})
@@ -76,7 +76,7 @@ class PhasedRoundTests(unittest.TestCase):
                              parent_manifest=baseline_sha, comparison_run="same-round")
         descriptor = {"schema_version": 1, "round_id": ROUND_ID, "phase": "candidates", "candidates": list(names)}
         if not legacy:
-            path = f"config/{CONFIG_NAME}"
+            path = f"configs/{CONFIG_NAME}"
             descriptor.update(
                 case_modes={name: "tune" if name in tune else "native" for name in cases},
                 case_commits={name: sha(name.encode())[:40] for name in cases},
@@ -234,7 +234,7 @@ class PhasedRoundTests(unittest.TestCase):
         self.assertEqual(decisions["fallback"]["mode"], "tune")
         self.assertIn("different device", decisions["wrong-device"]["reasons"][0])
         self.assertIn("missing", decisions["missing-key"]["reasons"][0])
-        changed = self.candidates / "candidates/native/config" / CONFIG_NAME
+        changed = self.candidates / "candidates/native/configs" / CONFIG_NAME
         changed.write_bytes(changed.read_bytes() + b"\n")
         self.assertEqual(run_round.candidate_decisions(self.candidates)["native"]["status"], "pending")
 
@@ -253,9 +253,21 @@ class PhasedRoundTests(unittest.TestCase):
             self.assertEqual(contents.read(candidate), b"../../../baseline/inputs/record.pt")
             self.assertIn(f"{self.candidates.name}/round-results.json", names)
             self.assertNotIn(f"{self.candidates.name}/{archive.name}", names)
-            self.assertIn(f"{self.candidates.name}/baseline/config/{CONFIG_NAME}", names)
-            self.assertIn(f"{self.candidates.name}/candidates/one/config/{CONFIG_NAME}", names)
+            self.assertIn(f"{self.candidates.name}/baseline/configs/{CONFIG_NAME}", names)
+            self.assertIn(f"{self.candidates.name}/candidates/one/configs/{CONFIG_NAME}", names)
             self.assertFalse(any(name.endswith("/fixed_profile.py") for name in names))
+
+    def test_legacy_inventory_verifies_original_paths_and_rejects_mixed_roots(self):
+        path = f"config/{CONFIG_NAME}"
+        digest = write_json(self.baseline / path, {"config": {CONFIG_KEY: CONFIG}})
+        file = {"path": path, "role": "runtime", "sha256": digest}
+        manifest = {"fixed_config_dir": "config", "required_files": [file]}
+        self.assertEqual(run_round._sealed_config_inventory(self.baseline, manifest), {path: digest})
+        with self.assertRaisesRegex(ValueError, "differs from the sealed inventory"):
+            run_round._manifest_configs(dict(manifest, fixed_config_dir="configs"))
+        manifest["required_files"].append(dict(file, path=f"configs/{CONFIG_NAME}"))
+        with self.assertRaisesRegex(ValueError, "differs from the sealed inventory"):
+            run_round._manifest_configs(manifest)
 
     def test_legacy_phase_without_a_build_time_witness_cannot_qualify(self):
         self.make_candidates("one", legacy=True)
@@ -384,10 +396,10 @@ class PhasedRoundTests(unittest.TestCase):
             }
             if mode == "native":
                 manifest["required_files"][0]["sha256"] = write_json(
-                    case / "config" / CONFIG_NAME, {"config": {CONFIG_KEY: dict(CONFIG, BLOCK_N=32)}},
+                    case / "configs" / CONFIG_NAME, {"config": {CONFIG_KEY: dict(CONFIG, BLOCK_N=32)}},
                 )
             else:
-                (case / "config" / CONFIG_NAME).unlink()
+                (case / "configs" / CONFIG_NAME).unlink()
                 manifest["required_files"] = []
             write_json(manifest_path, manifest)
             prepared[name] = manifest
@@ -404,7 +416,7 @@ class PhasedRoundTests(unittest.TestCase):
                 raise ValueError("Commit your changes")
             return prepared[case.name]
 
-        native_path = f"config/{CONFIG_NAME}"
+        native_path = f"configs/{CONFIG_NAME}"
         hit = {"kernel": "k", "key": CONFIG_KEY, "path": native_path, "options": dict(CONFIG, BLOCK_N=32),
                "sha256": prepared["manual-native"]["required_files"][0]["sha256"]}
 

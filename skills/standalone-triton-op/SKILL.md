@@ -11,7 +11,7 @@ description: 从现有项目提取指定 Triton 算子，交付独立推理、�
 
 追踪完整调用闭包，覆盖可选分支、JIT helper、常量、类及 import 时依赖。原文件内的函数留在推理主文件，外部依赖按来源拆至同目录模块。按原源码保留 kernel、入口和 helper 的签名、默认值、计算、控制流、注释与装饰器。仅改动独立导入和离线配置所需的 host launch，裁剪闭包之外的定义。
 
-在 import 时读取 `<kernel>-device=<label>.json` 中的原始 `config` 字典，按 `(kernel_name, device_label)` 缓存。设备标签使用无参 `get_gpu_label()`，在首次查询时从当前设备取得 `<arch>_cu<数量>` 并缓存。host 先按 autotune 标量及 kernel 签名顺序中的 tensor dtype 构键，再查配置。命中使用完整 launch 参数，未命中使用原常量和分支推导出的默认配置，直接调用 `kernel[grid](..., **config)`。文件位置、键类型和导出命令见 [离线配置与图计时](references/autotune-and-benchmark.md)。
+推理模块用 `_CONFIG_DIR = Path(__file__).resolve().parent / "configs"` 定位离线配置。import 时从 `configs/` 或 `configs/<kernel>/` 下的 `<kernel>-device=<label>.json` 读取原始 `config` 字典，按 `(kernel_name, device_label)` 缓存。设备标签使用无参 `get_gpu_label()`，在首次查询时从当前设备取得 `<arch>_cu<数量>` 并缓存。host 先按 autotune 标量及 kernel 签名顺序中的 tensor dtype 构键，再查配置。命中使用完整 launch 参数，未命中使用原常量和分支推导出的默认配置，直接调用 `kernel[grid](..., **config)`。文件位置、键类型和导出命令见 [离线配置与图计时](references/autotune-and-benchmark.md)。
 
 ## 2. 构造 CASES 和 benchmark
 

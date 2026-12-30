@@ -19,20 +19,25 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 PROTOCOL = {"timer": "cuda_graph", "unit": "us", "quantile": 0.5, "seed": 0,
             "warmup_ms": 25, "rep_ms": 100, "check_samples": 0}
-CONFIG = re.compile(r"(.+?)/config/(?:[^/]+/)?([^/]+)-device=([^/=]+)\.json")
+CONFIG = re.compile(r"(.+?)/(configs?)/(?:[^/]+/)?([^/]+)-device=([^/=]+)\.json")
 
 
 def configs(root, files):
-    """Bind the config map read by native inference, including legacy exports."""
-    maps, seen = {}, set()
+    """Bind the native config map from ZIP contents (host) or verified files (device)."""
+    maps, seen, folders = {}, set(), {}
     for path in files:
         match = CONFIG.fullmatch(path)
         if not match:
             continue
-        value = json.loads((Path(root) / path).read_bytes())["config"]
-        if not isinstance(value, dict) or match.groups() in seen:
+        prefix, folder, kernel, device = match.groups()
+        if folders.setdefault(prefix, folder) != folder:
+            raise ValueError(f"Conflicting configuration directories for {prefix}")
+        identity = prefix, kernel, device
+        data = files[path] if root is None else (Path(root) / path).read_bytes()
+        value = json.loads(data)["config"]
+        if not isinstance(value, dict) or identity in seen:
             raise ValueError(f"Invalid or duplicate configuration: {path}")
-        seen.add(match.groups())
+        seen.add(identity)
         maps[path] = value
     return maps
 
@@ -58,7 +63,7 @@ def _numbers(samples):
 
 
 def _check_device(plan, label):
-    targets = {CONFIG.fullmatch(p).group(3) for p in plan["configs"] if p.startswith("source/")}
+    targets = {CONFIG.fullmatch(p).group(4) for p in plan["configs"] if p.startswith("source/")}
     if targets and label not in targets:
         raise ValueError("Device does not match optimized source config")
 
@@ -80,7 +85,7 @@ def _check_route(plan, name, spec, directory, sample, label):
         raise ValueError(f"{directory}: unexpected kernel route")
     lookup = {}
     for path, entries in plan["configs"].items():
-        prefix, kernel, device = CONFIG.fullmatch(path).groups()
+        prefix, _, kernel, device = CONFIG.fullmatch(path).groups()
         if prefix == directory and device == label:
             lookup[kernel] = entries
     hits = set()

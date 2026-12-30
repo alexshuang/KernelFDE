@@ -105,6 +105,10 @@ def install_builder(directory: Path, *, stem, operator, entry, case_source, code
         workspace._regular_file(directory, name)
     if set(code) & set(runtime):
         raise ValueError("Declare each file as either code or runtime")
+    workspace.config_directory([*code, *runtime])
+    workspace._check_config_roots(directory)
+    if workspace.config_directory(code):
+        raise ValueError("Declare configuration JSON files using --runtime instead of --code")
     env = _environment(environment)
     cases, defaults = profile_cases.catalog(directory, stem, env)
     bindings = profile_cases.bind_recordings(directory, entry, cases, defaults) if case_source == "pt" else {}
@@ -123,7 +127,7 @@ def install_builder(directory: Path, *, stem, operator, entry, case_source, code
 
 
 def prepare(source: Path, destination: Path, *, tune_module: str, fixed_module=None, frozen_configs=None,
-            full_capture=False, environment=(),
+            verified_configs=None, full_capture=False, environment=(),
             operator=None, entry=None, pt=None, code=(), runtime=(), input_shapes=None) -> dict:
     """Prepare a new Git-backed baseline from a raw directory or verified sealed worktree."""
     source = workspace._directory(source)
@@ -136,8 +140,19 @@ def prepare(source: Path, destination: Path, *, tune_module: str, fixed_module=N
         raise ValueError("A raw directory requires --operator, --entry, --pt and at least one --code path")
     if fixed_module is not None and frozen_configs is None:
         raise ValueError("The standalone profiling entry requires copied configuration exports")
-    copied = {f"{workspace.CONFIG_DIRECTORY}/{name}": data for name, data in
-              workspace.snapshot_config_files(Path(frozen_configs)).items()} if frozen_configs is not None else {}
+    if fixed_module is not None and not all(_identifier(part) for part in fixed_module.split(".")):
+        raise ValueError("Use a Python module path for the fixed entry")
+    package = (fixed_module or "").split(".")[:-1]
+    target_directory = "/".join([*package, workspace.CONFIG_DIRECTORY])
+    workspace._required_parts(target_directory)
+    snapshot = workspace.snapshot_config_files(Path(frozen_configs)) if frozen_configs is not None else {}
+    copied = {f"{target_directory}/{name}": data for name, data in snapshot.items()}
+    if verified_configs is not None:
+        export = workspace.exported_config_directory(source)
+        observed = [{"path": f"output/{export.name}/{name}", "sha256": workspace._sha256(data)}
+                    for name, data in snapshot.items()]
+        if not observed or observed != verified_configs:
+            raise ValueError("Copied configurations differ from the verified autotune winners in output/configs/")
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     with workspace._exclusive(destination.with_name(f".{destination.name}.prepare.lock")):
@@ -146,6 +161,7 @@ def prepare(source: Path, destination: Path, *, tune_module: str, fixed_module=N
         with workspace._stage_candidate(destination.parent) as staging:
             staged = staging / "baseline"
             old_config_directory = None
+            preserve_native = False
             if sealed:
                 original = workspace.copy_baseline(source, staged, standalone=True)
                 operator, entry, pt = (original[field] for field in ("operator", "entry", "pt_path"))
@@ -153,10 +169,16 @@ def prepare(source: Path, destination: Path, *, tune_module: str, fixed_module=N
                 runtime = [record["path"] for record in original["required_files"] if record["role"] == "runtime"]
                 input_shapes = original.get("input_shapes")
                 old_config_directory = workspace.fixed_config_directory(original)
+                if (old_config_directory and copied
+                        and Path(frozen_configs).resolve() == (source / old_config_directory).resolve()):
+                    if snapshot != workspace.snapshot_config_files(staged / old_config_directory):
+                        raise ValueError("Native configuration snapshot differs from the sealed inventory")
+                    preserve_native = workspace.normalize_config_directory(old_config_directory) == target_directory
                 (staged / workspace.MANIFEST).unlink()
             else:
                 if workspace._head(source) is not None:
                     raise ValueError("Seal the original Git workspace using its current inputs before preparing a new baseline")
+                workspace._check_config_roots(source)
                 # The required collector remains case-specific and supplies winner information.
                 for relative in dict.fromkeys([*code, *runtime, pt, COLLECTOR]):
                     if relative in GENERATED:
@@ -172,43 +194,49 @@ def prepare(source: Path, destination: Path, *, tune_module: str, fixed_module=N
             if set(code).intersection(GENERATED):
                 raise ValueError("Generated profiling files must have the runtime role")
             workspace._regular_file(staged, COLLECTOR)
-            directories = {old_config_directory} - {None}
-            if copied:
-                directories.add(workspace.CONFIG_DIRECTORY)
-            removed = {path for path in runtime if path.split("/", 1)[0] in directories}
+            current = workspace.config_directory([*code, *runtime])
+            # A fresh export replaces the entire old tree, including files at matching paths.
+            replacing = current if (copied or old_config_directory) and not preserve_native else None
+            removed = {path for path in runtime if replacing and path.startswith(f"{replacing}/")}
             if old_config_directory == workspace.LEGACY_FIXED_CONFIG_DIRECTORY and "fixed_profile.py" in runtime:
                 removed.add("fixed_profile.py")
-            if set(code).intersection(copied):
+            if workspace.config_directory(code):
                 raise ValueError("A copied configuration cannot replace an operator source file")
             managed = set(GENERATED).union(removed, copied)
             before = {name: (staged / name).read_bytes() for name in managed if (staged / name).is_file()}
-            for name in removed - copied.keys():
+            for name in removed:
                 (staged / name).unlink()
             parents = {parent for name in removed for parent in PurePosixPath(name).parents if parent.parts}
             for parent in sorted(parents, key=lambda path: len(path.parts), reverse=True):
                 directory = staged / parent
                 if workspace._exists(directory) and not any(workspace._directory(directory).iterdir()):
                     directory.rmdir()
-            for name, data in copied.items():
-                target = staged / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
+            runtime = [name for name in runtime if name not in removed]
+            migrated = workspace._normalize_staged_configs(staged, code, runtime)
+            runtime = [workspace.normalize_config_path(name) for name in runtime]
+            if not preserve_native:
+                for name, data in copied.items():
+                    target = staged / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
             render(staged, tune_module=tune_module, entry=entry, fixed_module=fixed_module,
                    full_capture=full_capture, environment=environment, replace=True)
             for name in HELPERS:
                 shutil.copyfile(SCRIPTS / name, staged / name)
             after = {name: (staged / name).read_bytes() for name in managed if (staged / name).is_file()}
-            changed = {name for name in managed if before.get(name) != after.get(name)}
+            changed = migrated | {name for name in managed if before.get(name) != after.get(name)}
             if sealed:
                 workspace._set_git_excludes(staged)
                 if changed:
                     workspace._commit_sources(staged, sorted(changed), "Update shared profiling runtime")
             manifest = workspace.seal(
                 staged, operator=operator, entry=entry, pt=pt, code=code,
-                runtime=list(dict.fromkeys([*(name for name in runtime if name not in removed), *GENERATED, COLLECTOR, *copied])),
-                input_shapes=input_shapes, fixed_config_dir=workspace.CONFIG_DIRECTORY if copied else None,
+                runtime=list(dict.fromkeys([*runtime, *GENERATED, COLLECTOR, *copied])),
+                input_shapes=input_shapes, fixed_config_dir=target_directory if copied else None,
             )
             workspace.load_verified(staged)
+            if copied and workspace.snapshot_config_files(staged / target_directory) != snapshot:
+                raise ValueError("Published configuration tree differs from the selected exports")
             if workspace._exists(destination):
                 raise FileExistsError(f"Baseline destination already exists: {destination}")
             staged.rename(destination)

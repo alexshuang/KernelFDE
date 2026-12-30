@@ -18,7 +18,7 @@
 
 ## 对齐运行和计时
 
-从 `profile-run.json` 核对运行 ID、构建、PT、设备和运行栈，用 `xprof.log` 和 `configs/` 确认实际 winner。`xcu.log` 记录 trace、dispatch、XCD 和导出文件的对应关系。旧包含多个 `*_results` 时，依据本轮采样日志匹配对应的 `.perf`。
+从 `profile-run.json` 核对运行 ID、构建、PT、设备和运行栈。调优运行用 `xprof.log` 和 `output/configs/` 确认实际 winner，原生运行核对包内 `configs/` 与配置命中记录。旧包按清单读取 `config/`。`xcu.log` 记录 trace、dispatch、XCD 和导出文件的对应关系。旧包含多个 `*_results` 时，依据本轮采样日志匹配对应的 `.perf`。
 
 从 `dispatch_summary.csv` 的 `Dispatch id`、`Kernel`、`XCD` 和 `Duration [ms]` 读取逐派发耗时。多份同名表带有 trace、结果目录后缀时，按 `xcu.log` 选取对应计时表。跨运行按目标 kernel、逻辑 launch 和 workload 配对。dispatch ID 只在该 trace 内标识派发，配置、设备或采样协议不一致时写明差异。`perf_out/` 的 `triton` 是独立的整算子 benchmark，按自己的协议记录。
 

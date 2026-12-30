@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/kernel-optimize/scripts"
 sys.path.insert(0, str(SCRIPTS))
-from build_round import build_round, workspace
+from build_round import _commit_diff, build_round, workspace
 
 
 class BuildRoundTests(unittest.TestCase):
@@ -51,6 +51,46 @@ class BuildRoundTests(unittest.TestCase):
             spec["combined_proposal_id"] = combined
         path.write_text(json.dumps(spec), encoding="utf-8")
         return path
+
+    def test_legacy_baseline_and_manual_diff_migrate_only_config_paths(self):
+        source = self.root / "legacy"
+        (source / "inputs").mkdir(parents=True)
+        (source / self.pt_name).write_bytes(b"recorded input")
+        (source / "one.py").write_bytes(b"x = 1\n")
+        (source / "two.py").write_bytes(b'_CONFIG_DIR = Path(__file__).resolve().parent / "config"\n')
+        (source / "prof.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
+        old = "config/work/work-device=gfx938_cu72.json"
+        new = "configs/work/work-device=gfx938_cu72.json"
+        (source / old).parent.mkdir(parents=True)
+        (source / old).write_bytes(b'{"config": {}}\n')
+        workspace.seal(source, operator="example", entry="compute", pt=self.pt_name, code=["one.py", "two.py"],
+                       runtime=["prof.sh", old], fixed_config_dir="config")
+        head = workspace._head(source)
+        # The unchanged context of this patch still contains the legacy loader.
+        module = source / "two.py"
+        original = module.read_bytes()
+        module.write_bytes(original + b'flag = "config/unchanged"\n')
+        (self.root / "flag.patch").write_bytes(workspace._git(source, "diff", "--", module.name).stdout)
+        module.write_bytes(original)
+        spec = self.spec([dict(name="one", proposal_id="one", text="Add flag", patch="flag.patch")])
+        result = build_round(source, spec, self.root / "rounds", stamp="20261207165000")
+        base = Path(result["directory"]) / "baseline"
+        for case in (base, base.parent / "candidates/one"):
+            self.assertEqual(workspace.load_verified(case)["fixed_config_dir"], "configs")
+            self.assertEqual((case / new).read_bytes(), (source / old).read_bytes())
+            self.assertFalse((case / "config").exists())
+            self.assertIn(b'/ "configs"', (case / "two.py").read_bytes())
+        self.assertEqual(workspace._head(source), head)
+        self.assertIn(b'flag = "config/unchanged"', (base.parent / "candidates/one/two.py").read_bytes())
+        self.assertIn(b'/ "config"', (source / "two.py").read_bytes())
+        (source / old).write_bytes(b'{"config": {"key": {"num_warps": 4}}}\n')
+        (source / "one.py").write_bytes(b'x = "config/unchanged"\n')
+        changed = workspace._commit_sources(source, [old, "one.py"], "Update launch")
+        patch = _commit_diff(source, head, changed, config_root="config")
+        workspace._git(base, "apply", "--3way", "--index", "-", stdin=patch)
+        self.assertEqual((base / new).read_bytes(), (source / old).read_bytes())
+        self.assertEqual((base / "one.py").read_bytes(), (source / "one.py").read_bytes())
+        self.assertFalse((base / "config").exists())
 
     def test_round_preserves_inputs_and_independent_commits(self):
         plans = [dict(name=name, proposal_id=f"suggestion-{name}", text=f"修改 {name}", patch=self.patch(name, value).name)

@@ -45,14 +45,14 @@ class DSV4ConfigTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def fixture(self, *, args=ARGS, key=KEY, options=OPTIONS, source=SOURCE, nested="", entry=ENTRY):
+    def fixture(self, *, args=ARGS, key=KEY, options=OPTIONS, source=SOURCE, nested="", entry=ENTRY, folder="configs"):
         root = Path(tempfile.mkdtemp(dir=self.root))
         (root / "inputs").mkdir()
         pt = f"inputs/{ENTRY}-1815e475dcd4.pt"
         with ZipFile(root / pt, "w") as archive:
             archive.writestr("test/data.pkl", pickle.dumps({"func_name": entry, "inputs": args}))
         (root / "fixed.py").write_text(source, encoding="utf-8")
-        config = root / "config" / nested / f"{KERNEL}-device={LABEL}.json"
+        config = root / folder / nested / f"{KERNEL}-device={LABEL}.json"
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({"config": {key: options}}), encoding="utf-8")
         # Build a real sealed inventory without a new Git repository per negative case.
@@ -68,13 +68,21 @@ class DSV4ConfigTests(unittest.TestCase):
         for nested in ("", KERNEL):
             root = self.fixture(nested=nested)
             hit, = self.hits(root, {**DEVICE, "name": "different display name"})
-            path = Path("config") / nested / f"{KERNEL}-device={LABEL}.json"
+            path = Path("configs") / nested / f"{KERNEL}-device={LABEL}.json"
             self.assertEqual(hit, dict(kernel=KERNEL, key=KEY, path=path.as_posix(), device=LABEL,
                                        options=OPTIONS, sha256=check.workspace._file_sha256(root / path)))
             self.assertFalse((root / "output").exists())
         options = {**OPTIONS, "num_warps": 8, "waves_per_eu": 2}
         changed = SOURCE.replace('raise RuntimeError("the build host must not import the kernel")', 'return 1')
         self.assertEqual(self.hits(self.fixture(options=options, source=changed))[0]["options"], options)
+
+    def test_legacy_inventory_requires_its_matching_loader(self):
+        legacy = SOURCE.replace('/ "configs"', '/ "config"')
+        old = self.fixture(source=legacy, folder="config", nested=KERNEL)
+        self.assertEqual(self.hits(old)[0]["path"], f"config/{KERNEL}/{KERNEL}-device={LABEL}.json")
+        for source, folder in ((legacy, "configs"), (SOURCE, "config")):
+            with self.subTest(folder=folder), self.assertRaisesRegex(ValueError, "native configuration contract"):
+                self.hits(self.fixture(source=source, folder=folder))
 
     def test_casts_q_views_cache_and_keeps_both_placeholder_dtypes(self):
         args = dict(ARGS, q="288x64x512xf16=0", indices="288x128xi64=0")
@@ -96,7 +104,7 @@ class DSV4ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "would ignore"):
             self.hits(self.fixture(nested="wrong_kernel"))
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-            next((root / "config").glob("*.json")).write_text("{}")
+            next((root / "configs").glob("*.json")).write_text("{}")
             self.hits(root)
 
     def test_checks_replay_strides_and_dimensions(self):

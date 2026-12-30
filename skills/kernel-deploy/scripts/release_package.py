@@ -122,16 +122,36 @@ def dependencies(stem, source, dest):
     return incoming, old, merged
 
 
-def config_files(root, folder="config"):
-    directory = root / folder
-    if not directory.exists():
-        return {}
-    workspace._directory(directory)
+def config_files(root, folder=None):
+    """Keep the paths on disk for snapshots. Never silently mix config roots."""
+    folders = (workspace.CONFIG_DIRECTORY, workspace.LEGACY_CONFIG_DIRECTORY)
+    if folder == workspace.LEGACY_FIXED_CONFIG_DIRECTORY:
+        folders += (folder,)
     paths = []
-    for file in directory.rglob("*.json"):
-        if file.name == "config.json" or workspace.CONFIG_EXPORT.fullmatch(file.name):
-            paths.append(file.relative_to(root).as_posix())
-    return read_files(root, sorted(paths))
+    for name in folders:
+        directory = root / name
+        if not directory.exists():
+            continue
+        workspace._directory(directory)
+        for file in directory.rglob("*.json"):
+            if file.name == "config.json" or workspace.CONFIG_EXPORT.fullmatch(file.name):
+                paths.append(file.relative_to(root).as_posix())
+    actual = workspace.config_directory(paths)
+    if folder and actual and folder != actual:
+        raise ValueError(f"Configuration directory differs from manifest: {actual} != {folder}")
+    return read_files(root, paths)
+
+
+def snapshot_configs(files):
+    folder = workspace.config_directory(files)
+    return {name: data for name, data in files.items() if folder and name.startswith(f"{folder}/")}
+
+
+def normalize_package(files):
+    """Migrate derived copies only. Preserve all config bytes and subdirectories."""
+    workspace.config_directory(files)  # Reject mixed roots before remapping paths.
+    return {workspace.normalize_config_path(name): workspace.normalize_config_loader(data)
+            if name.endswith(".py") else data for name, data in files.items()}
 
 
 def _unique(pairs):
@@ -145,6 +165,7 @@ def _unique(pairs):
 
 def config_groups(files):
     """(kernel, device) -> (filename, key mapping), including Hcutune directory exports."""
+    workspace.config_directory(files)
     groups = {}
     for name, data in files.items():
         path = Path(name)
@@ -188,15 +209,17 @@ def _may_affect(kernel, key, cases):
 
 def merge_configs(before, incoming, cases):
     """Preserve existing keys. A conflicting winner becomes a *staged* whole-option replacement."""
+    before = normalize_package(before)
     previous = config_groups(before)
     documents, changes = {}, []
     exports = {}
     additions = config_groups(incoming)
     for identity in sorted(previous.keys() | additions.keys()):
         kernel, device = identity
-        path, old = previous.get(identity, (f"config/{kernel}-device={device}.json", {}))
+        export = f"{workspace.CONFIG_DIRECTORY}/{kernel}-device={device}.json"
+        path, old = previous.get(identity, (export, {}))
         if Path(path).name == "config.json":
-            path = f"config/{kernel}-device={device}.json"
+            path = export
         _, new = additions.get(identity, (None, {}))
         for key, options in new.items():
             if old.get(key) != options:
@@ -244,15 +267,17 @@ def validate_package(files, stem, entry, reference=None, forbidden=()):
             raise ValueError(f"Unexpected input provenance in {name}")
         if name.endswith(".py"):
             compile(data, name, "exec")
+            if workspace.normalize_config_loader(data) != data:
+                raise ValueError(f"Expected {workspace.CONFIG_DIRECTORY}/ configuration loader in {name}")
             for module, _, relative in _imports(data):
                 if relative and module + ".py" not in files:
                     raise ValueError(f"Missing local module {module} imported by {name}")
-        elif not name.startswith("config/") or set(json.loads(data)) != {"config"}:
+        elif not name.startswith(f"{workspace.CONFIG_DIRECTORY}/") or set(json.loads(data)) != {"config"}:
             raise ValueError(f"Unexpected file or metadata in {name}")
     api = _api(files[names[0]])
     if entry not in api or reference and api[entry] != _api(reference).get(entry):
         raise ValueError(f"Public entry signature changed: {entry}")
-    configs = {k: v for k, v in files.items() if k.startswith("config/")}
+    configs = snapshot_configs(files)
     for name in configs:
         if Path(name).name == "config.json":
             continue

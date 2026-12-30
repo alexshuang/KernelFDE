@@ -71,7 +71,7 @@ return None
 
 NATIVE_GLOBALS = '''
 _is_hip = is_hip()
-_CONFIG_DIR = Path(__file__).resolve().parent / "config"
+_CONFIG_DIR = Path(__file__).resolve().parent / "configs"
 _CONFIGS = _load_configs()
 _STAGE1_KERNELS = {"_fwd_kernel_stage1", "_fwd_grouped_kernel_stage1"}
 _REQUIRED_CONFIG_OPTIONS = {"num_warps", "num_stages"}
@@ -87,7 +87,7 @@ DSV4_GLOBALS = '''
 DSV4_D_V = 512
 SPLITK_TOPK_THRESHOLD = 8192
 BUFFER_OPS_DISABLE_THRESHOLD = 2 * 1024 * 1024 * 1024
-_CONFIG_DIR = Path(__file__).resolve().parent / "config"
+_CONFIG_DIR = Path(__file__).resolve().parent / "configs"
 _FALLBACKS = {
     "_fused_gather_attn_dsv4_kernel": dict(BLOCK_H=16, BLOCK_N=32, num_warps=4, num_stages=1),
     "_fused_gather_attn_dsv4_splitk_kernel": dict(BLOCK_H=16, BLOCK_N=16, num_warps=4, num_stages=1),
@@ -609,7 +609,6 @@ def _dsv4_key(values: dict) -> str:
 
 
 def _dsv4_hit(tree, entry, values, snapshots, directory, label):
-    _require_statements(tree, DSV4_GLOBALS)
     _function(tree, DSV4_KERNEL)
     signatures = {
         DSV4_ENTRY: ("q", "kv_cache", "indices", "block_size", "sm_scale", "topk_length", "attn_sink", "s_q"),
@@ -676,10 +675,17 @@ def check_config_hits(case, *, module: str, device: dict, environment: list[str]
     if recorded_entry != entry.name:
         raise ValueError(f"PT entry {recorded_entry!r} does not match the fixed replay entry {entry.name}")
     values = _parameter_values(entry, arguments)
-    config_dir = source.parent / "config"
+    # Validate the actual loader against the sealed paths. Never use a legacy
+    # file to satisfy a missing key in a new package (or the other way around).
+    folder = workspace.config_directory(runtime)
+    if (folder is None or Path(folder) not in (source.parent / "configs", source.parent / "config")
+            or manifest.get("fixed_config_dir") not in (None, folder)):
+        raise ValueError("Missing or inconsistent sealed native configuration directory")
+    config_dir = Path(folder)
+    contract = DSV4_GLOBALS if entry.name == DSV4_ENTRY else NATIVE_GLOBALS
+    _require_statements(tree, contract.replace('/ "configs"', f'/ "{config_dir.name}"'))
     if entry.name == DSV4_ENTRY:
         return [_dsv4_hit(tree, entry, values, _configs(case, config_dir, runtime), config_dir, label)]
-    _require_statements(tree, NATIVE_GLOBALS)
     for name, body in NATIVE_FUNCTIONS.items():
         _require_function_body(tree, name, body)
     fused_route = _route(tree, entry)
