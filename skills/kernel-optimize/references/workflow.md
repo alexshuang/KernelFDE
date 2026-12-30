@@ -27,7 +27,7 @@
 
 初始 profiling ZIP 和 `<输入标识>-<时间戳>-return.zip` 都可作为下一轮输入，完整解压目录也可。收到回传先用 `build_round.py inspect` 确认基线及可重放的候选。比对同轮运行、同一 PT、设备、运行栈、benchmark 工作量和数值校验。至少一条匹配的整算子 benchmark 耗时下降超过 3%，且所有匹配行均无退化，才可晋级或重放。耗时下降率使用 `1 - 候选耗时 / 基线耗时`。基线为 100 µs 时，低于 97 µs 才跨过门槛。多行按逐行加速比的几何平均排序，同分沿用提案顺序。最快的达标候选成为新基线，暂无达标项时沿用原基线。
 
-新基线保留入选源码和已经测过的配置。普通方案从 `config/` 原样复制 winner，入选调优候选使用它本次导出的 winner，下一轮都从原生入口进行基线复测。构建端用选定 PT 和目标设备核对 key。基线未命中则停止打包。普通候选未命中则跳过该项并记录原因。当前构建检查覆盖已验证的 grouped paged decode 路径。
+新基线保留入选源码和已经测过的配置。普通方案从 `config/` 原样复制 winner，入选调优候选使用它本次导出的 winner，下一轮都从原生入口进行基线复测。构建端用选定 PT 和目标设备核对 key。基线未命中则停止打包。普通候选未命中则跳过该项并记录原因。当前构建检查覆盖已验证的 grouped paged decode 和 DSV4 非 Split-K 路径。
 
 在新基线上优先独立重放上一轮其余达标候选。单项重放冲突时记录原因，继续生成其他候选。依据当前基线的派发、XCD 指标和编译产物设计新的单项 patch，可覆盖知识库之外的热点。对可比条件下已测出耗时改善不足 3% 的旧改动降低重试优先级，记录本轮构建或瓶颈变化带来的新依据。用 `build_round.py next` 出包，每轮使用更新的 `<输入标识>-<YYYYMMDDHHMMSS>.zip`。目录包含 `baseline/`、单项候选和 `run_round.py`，各候选共享原始 PT。显式 `mode: "tune"` 的候选按自身 `triton.Config` 列表 autotune。 [HCU Triton 优化技能](../../hcu-triton-optimization/SKILL.md)
 
@@ -35,11 +35,13 @@
 
 Decode 用户明确指定回传中独立测量的手动提交时，下一轮 spec 可用 `manual_baseline` 指定 `candidate` 和完整 `commit`，并提供匹配其输入与写回契约的 checker。构建核对手动提交与封存基线的父子关系、实际源码、固定配置、PT 摘要和可信连续页前提，在新包用提交里的文件重新封存。仍指向旧清单的独立计时作为观测写入日志，下一轮晋级使用重新绑定的同轮证据。支持读取 ZIP 与 `.tar.gz` 回传。
 
-在 HCU 用 `unzip` 解压整轮，在根目录执行 `python3 run_round.py`。脚本先跑基线与所有候选的 benchmark 及随包数值校验，随后按 `-p` / `--profile-level` 使用同一轮运行缓存采样候选。基线只参与 benchmark 和校验。可加 `--hbm-bandwidth` 在算子前测 HBM。单项失败时继续其余方案。
+在 HCU 用 `unzip` 解压整轮，在根目录执行 `python3 run_round.py`。脚本先跑基线与所有候选的 benchmark 及随包数值校验，随后使用同一轮运行缓存采样。规格填 `profile_baseline: true` 时，校验通过的基线也采样。候选范围由规格 `profile_level` 决定，省略时为 1，命令行 `-p` / `--profile-level` 优先。单项失败时继续其余方案。
+
+构建时从初始回传的 `output/hardware-peaks.json` 或上轮根目录继承已绑定的峰值原件。设备端核验架构、CU 数和运行栈，缺失或失效时在计时和采样结束后独立补测。手动指定 `--hbm-bandwidth` 仍可额外做算子前带宽测试。分析前读[峰值分析](peak-analysis.md)，按当前派发工作量重新计算各项百分比。
 
 | 级别 | 采样范围 |
 |---|---|
-| `1`（默认） | 最快的达标候选，与回传晋级采用相同的判定和排序。 |
+| `1` | 最快的达标候选，与回传晋级采用相同的判定和排序。 |
 | `2` | 所有数值校验通过且满足上述耗时门槛和可比条件的候选。 |
 | `3` | 所有 benchmark 成功且数值校验通过的候选，包括与基线不可比或性能未达标的候选。 |
 
@@ -76,11 +78,18 @@ python -B LOG_TOOL show LOG
 
 先从当前基线方案自身的 `output/dispatch_summary.csv` 读取派发耗时，再用对应的 `<kernel_name>_metrics_xcd_<N>.csv` 做主诊断，结合 `.amdgcn` 和 `.ttgir` 解释瓶颈。新基线上一轮是候选时，优先使用该候选被选中的同次采样。有 `summary.csv` 或 `thread_trace.csv` 时补充吞吐、带宽或逐指令采样。旧回传也可分析嵌套 metrics 和 GUI 导出。缺少当前采样时注明证据缺口。若构建、PT、生效配置、设备和运行栈均匹配，可引用历史采样作为上下文，保留原运行 ID 并标注待验证假设。 [XCompute profiling 材料](../../hcu-triton-optimization/references/xcompute-profiling.md)
 
-`report.json` 填写校验状态与设备证据。示例中的 `protocol` 和 `launch` 是同口径测量应保持稳定的标识。`row` 按 CSV 记录从 1 开始计数，含表头。`field` 使用原表头。改动 `num_warps` 等实验因子时，实际配置由设备回传留证，逻辑 launch 标识保持一致。
+`report.json` 填写校验状态、设备证据及每条派发的 `performance`。按[峰值分析](peak-analysis.md)替换示例中的假定工作量和诊断。`protocol` 和 `launch` 是同口径测量应保持稳定的标识。`row` 按 CSV 记录从 1 开始计数，含表头。`field` 使用原表头。改动 `num_warps` 等实验因子时，实际配置由设备回传留证，逻辑 launch 标识保持一致。
 
 ```json
 {
   "text": "XCompute 导出的同一 PT 的目标 kernel 回传",
+  "performance": [{
+    "kernel": "stage1_kernel", "row": 2,
+    "work": {"hbm_read": 134217728, "hbm_write": 2097152, "bf16_matmul": 4294967296},
+    "basis": "示例。每个有效槽读取 1024 B，131072 个槽共写出 2 MiB，每槽 32768 BF16 FLOP。",
+    "bound": "memory", "advice": "continue",
+    "reason": "示例。读侧理想耗时最高，访存依赖等待多，下一轮测试合并加载。"
+  }],
   "correctness": {
     "status": "passed",
     "evidence": "本轮 reference 校验命令与实际通过记录",
@@ -107,7 +116,7 @@ python -B LOG_TOOL show LOG
 
 - 分析使用 `## <编号>/<序号> 分析`。开头按派发耗时表逐 kernel 列出 duration（µs），重复 dispatch 保留标识。接着写与上一可比分析的前后耗时和 speed-up，再写性能瓶颈、证据及建议。用 `run_id` 引用已导入的采样。缺少可比数据时标记待测。
 - 优化使用 `## <编号>/<序号> 优化`，填写 `parent`、`优化详情` 和 `输出`。`parent` 引用本轮分析。`text` 写实际改动和候选提交的短 SHA，在候选目录可用 `git show <短 SHA>` 查看该提交及差异。`output` 填相对项目根目录的候选目录路径，例如 `output/optimization/<算子>/<轮次>/candidates/<候选>/`。候选目录中的 `changes.patch` 保存相对基线的改动。整轮 ZIP 在交付时提供，供一次下载基线和全部候选。
-- 每轮在对话中直接给出各目标 kernel 的本轮和上一可比轮次耗时及差值或倍数、主要瓶颈、建议和本轮实际改动。待复测的候选说明当前验证状态。
+- 每轮在日志和对话中直接给出各目标 kernel 的本轮和上一可比轮次耗时及差值或倍数、主要瓶颈、有效和硬件两种口径的理论与同机实测占比、继续或停止建议及本轮实际改动。待复测的候选说明当前验证状态。使用同轮比较时，建议用 `parent` 关联分析，保留新包生成的同轮对照关系，勿把 `comparison_run_id` 固定在首轮采样。
 
 日志编号前缀使用 `case_sha256` 的前 12 位。先散列算子源码，再散列按参数名排序的输入形状 JSON，将两个 32 字节摘要串接后再做 SHA-256。源码清单包括实际实现和分派所需模块，shape 数据只包含各张量的维度。序号按日志顺序追加。原始 PT 摘要用于运行校验和同一录制输入的比较。缺少 shape 的旧记录沿用已有编号。`show` 读取事件文件并输出结构化条目，复测时用对照运行关联并去重。
 
@@ -118,6 +127,8 @@ python -B LOG_TOOL show LOG
 ```json
 {
   "checker": "check_correctness.py",
+  "profile_baseline": true,
+  "profile_level": 2,
   "candidates": [
     {"name": "nonnegative-stride", "proposal_id": "CASE_ID/0002", "text": "说明实际改动", "patch": "patches/nonnegative-stride.patch"},
     {"name": "stage1-configs", "proposal_id": "CASE_ID/0003", "text": "比较目标 stage 1 配置", "patch": "patches/stage1-configs.patch", "mode": "tune"}

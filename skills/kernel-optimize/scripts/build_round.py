@@ -20,6 +20,7 @@ from zipfile import BadZipFile, ZipFile
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS.parents[1] / "standalone-triton-op" / "scripts"))
 import profile_workspace as workspace
+from render_profiling import PEAK_HELPERS
 
 
 INTEGRATION_CONTROL = "normalize-only-control"
@@ -425,8 +426,10 @@ def _phase_delivery(parent: Path, name: str, operator: str):
 
 
 def _write_phase(root: Path, descriptor: dict, checker: Path | None) -> None:
-    for file in ("run_round.py", "hbm_bandwidth.py"):
+    for file in ("run_round.py", "hbm_bandwidth.py", "round_peaks.py"):
         shutil.copyfile(SCRIPTS / file, root / file)
+    for file in (*PEAK_HELPERS, "profile_environment.py"):
+        shutil.copyfile(Path(workspace.__file__).with_name(file), root / file)
     shutil.copyfile(SCRIPTS / "check_config_hits.py", root / "manual_config_hits.py")
     if checker is not None:
         shutil.copyfile(checker, root / "correctness_check.py")
@@ -437,13 +440,15 @@ def _write_phase(root: Path, descriptor: dict, checker: Path | None) -> None:
              "", *[f"- {name} ({mode})" for name, mode in descriptor["case_modes"].items()], ""]
     validation = ("轮次脚本会运行随包提供的数值校验。" if checker is not None
                   else "采样选择使用与本轮运行 ID 绑定的数值校验证据。")
-    lines += ["加 --hbm-bandwidth 可在算子前测带宽。", validation,
+    lines += ["本轮默认沿用设备架构、CU 数量及运行栈匹配的 hardware-peaks.json。缺失或不匹配时，"
+              "在算子计时和采样后自动补测一次。回传的 round-results.json 记录峰值来源和文件摘要。",
+              "加 --hbm-bandwidth 可在算子前额外测带宽。", validation,
               f"回传轮次目录内的 {root.name}-return.zip。", ""]
     if "integration" in descriptor:
         control = descriptor["integration"]["control"]
         lines += [f"运行 `python3 run_round.py -p 3`，采集集成基线、`{control}` 对照和通过数值校验的候选。", ""]
     elif descriptor.get("profile_baseline"):
-        lines += ["运行 `python3 run_round.py -p 3`，采集基线和所有通过数值校验的候选。", ""]
+        lines += ["通过数值校验的基线也会采样，候选范围由下方采样级别决定。", ""]
     if "manual_baseline" in descriptor:
         manual = descriptor["manual_baseline"]
         lines += [
@@ -454,8 +459,9 @@ def _write_phase(root: Path, descriptor: dict, checker: Path | None) -> None:
     if descriptor.get("profile_variants"):
         variants = "、".join(f"`{name}`" for name in descriptor["profile_variants"])
         lines += [f"{variants} 的专用与回退路径使用同名 grouped stage 1 kernel，按派发 ID 分别核对。", ""]
-    lines += ["先跑基线和所有候选的 benchmark，再按 `-p` 或 `--profile-level` 对通过数值校验的候选采样。", "",
-              "- `-p 1`（默认）采样耗时下降超过 3% 的第一名。",
+    lines += ["先跑基线和所有候选的 benchmark，再按 `-p` 或 `--profile-level` 对通过数值校验的候选采样。",
+              f"本包默认使用 `-p {descriptor.get('profile_level', 1)}`。", "",
+              "- `-p 1` 采样耗时下降超过 3% 的第一名。",
               "- `-p 2` 采样所有耗时下降超过 3% 的候选。",
               "- `-p 3` 采样所有通过数值校验的候选。", ""]
     lines += ["手动调优时用 `cp -a baseline candidates/my-opt`，也可以复制已有候选。",
@@ -718,6 +724,7 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
     from check_config_hits import check_config_hits
     from render_profiling import prepare
     from round_input import input_kind, open_round_input
+    from round_peaks import inherit_peaks
 
     comparison, plans, _ = _read_spec(spec, phase1=True, allow_empty=True)
     settings = _read_object(spec)
@@ -739,6 +746,9 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
     profile_baseline = settings.get("profile_baseline", False)
     if type(profile_baseline) is not bool:
         raise ValueError("profile_baseline must be a boolean")
+    level = settings.get("profile_level", 1)
+    if type(level) is not int or level not in (1, 2, 3):
+        raise ValueError("profile_level must be 1, 2 or 3")
     profile_variants = settings.get("profile_variants", {})
     if (not isinstance(profile_variants, dict) or profile_variants.keys() - {plan.name for plan in plans}
             or any(variant != "grouped-wide-v" for variant in profile_variants.values())):
@@ -908,6 +918,9 @@ def build_next_round(source: Path, spec: Path, output_parent: Path, *, stamp: st
                 descriptor["manual_baseline"] = manual_evidence
             if integration is not None or profile_baseline:
                 descriptor["profile_baseline"] = True
+            if "profile_level" in settings:
+                descriptor["profile_level"] = level
+            descriptor["hardware_peaks"] = inherit_peaks(incoming, base, staged, run)
             if promotion is not None:
                 descriptor["promotion"] = promotion
             _write_phase(staged, descriptor, checker)

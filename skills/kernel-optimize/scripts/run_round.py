@@ -342,6 +342,10 @@ def _read_phase(root: Path) -> dict:
             raise ValueError("Invalid native integration control")
     if "profile_baseline" in plan and (phase != "round" or type(plan["profile_baseline"]) is not bool):
         raise ValueError("Invalid baseline profiling option")
+    if "profile_level" in plan and (
+        phase != "round" or type(plan["profile_level"]) is not int or plan["profile_level"] not in (1, 2, 3)
+    ):
+        raise ValueError("Invalid default profiling level")
     variants = plan.get("profile_variants", {})
     if (not isinstance(variants, dict) or variants.keys() - set(names)
             or any(recipe != WIDE_V_PROFILE for recipe in variants.values())):
@@ -1403,8 +1407,19 @@ def _run_benchmark_round(root: Path, plan: dict, *, hbm_bandwidth: bool, profile
     if descriptor_sha256 != _file_digest(root / ROUND):
         raise ValueError("Round descriptor changed during the benchmark and profiling run")
     summary = _save_summary(root / "candidates", rows, ROUND_SUMMARY_FIELDS)
+    # Keep optional reference measurements outside all operator timing and profiling.
+    try:
+        from round_peaks import finish_peaks
+
+        peaks = finish_peaks(root, plan, baseline_run)
+    except Exception as error:
+        # Optional device probes must never discard a completed benchmark or its checks.
+        peaks = {"source": "unavailable", "reason": str(error)}
+    if peaks.get("reason"):
+        print(f"Hardware peaks: {peaks['reason']}", file=sys.stderr, flush=True)
     _write_json(root / RESULTS, {**{key: plan[key] for key in ("schema_version", "phase", "round_id")},
                                  "descriptor_sha256": descriptor_sha256,
+                                 "hardware_peaks": peaks, "profile_level": profile_level,
                                  "baseline_git_commit": commits["baseline"],
                                  "baseline_run_id": cases["baseline"].get("run_id"),
                                  "summary_csv": summary.relative_to(root).as_posix(),
@@ -1479,18 +1494,20 @@ def _run_phase(root: Path, *, hbm_bandwidth: bool) -> Path:
 
 
 def run_round(root: Path, *, all_candidates: bool = False, hbm_bandwidth: bool = False,
-              profile_level: int = 1) -> Path:
-    if profile_level not in (1, 2, 3):
+              profile_level: int | None = None) -> Path:
+    if profile_level is not None and (type(profile_level) is not int or profile_level not in (1, 2, 3)):
         raise ValueError("Profile level must be 1, 2 or 3")
     if (root / ROUND).is_file():
         root = root.resolve()
         plan = _read_phase(root)
         if plan["phase"] == "round":
             plan = _register_manual_candidates(root, plan)
+            if profile_level is None:
+                profile_level = plan.get("profile_level", 1)
             return _run_benchmark_round(root, plan, hbm_bandwidth=hbm_bandwidth, profile_level=profile_level)
-        if profile_level == 1:
+        if profile_level in (None, 1):
             return _run_phase(root, hbm_bandwidth=hbm_bandwidth)
-    if profile_level != 1:
+    if profile_level not in (None, 1):
         raise ValueError("--profile-level 2 and 3 require a benchmark-first round package")
     baseline_root, *candidates = _ordered_cases(root.resolve(), all_candidates=all_candidates)
     hbm_report = None
@@ -1676,8 +1693,8 @@ def main() -> int:
     parser.add_argument("round_root", nargs="?", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--all-candidates", action="store_true",
                         help="For legacy packages, run every candidate instead of only full_opts.")
-    parser.add_argument("-p", "--profile-level", type=int, choices=(1, 2, 3), default=1,
-                        help="Profile the best correct candidate with over 3%% gain (1, default), "
+    parser.add_argument("-p", "--profile-level", type=int, choices=(1, 2, 3),
+                        help="Override the package default. Profile the best correct candidate with over 3%% gain (1), "
                              "every correct candidate with over 3%% gain (2), or every correct candidate (3).")
     parser.add_argument("--hbm-bandwidth", action="store_true",
                         help="Measure streaming read/write bandwidth before running the baseline and candidates.")
