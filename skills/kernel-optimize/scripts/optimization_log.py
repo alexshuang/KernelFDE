@@ -19,8 +19,10 @@ from urllib.parse import quote
 
 
 WORKSPACE_TOOLS = Path(__file__).resolve().parents[2] / "standalone-triton-op" / "scripts"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(WORKSPACE_TOOLS))
 from profile_workspace import SAME_ROUND, load_verified
+import peak_analysis
 
 
 TITLE = "# 优化日志\n"
@@ -315,6 +317,8 @@ def _event_body(event: dict) -> str:
             )
         sections.append(f"speed-up（相比 {comparison['event_id']}）\n\n" + "\n".join(speedups))
 
+    if "peak_analysis" in event:
+        sections.append(peak_analysis.markdown(event["peak_analysis"]))
     sections.append(f"性能瓶颈分析：{event['text']}")
     if event.get("suggestions"):
         sections.append("优化建议\n\n" + "\n".join(f"- {_single_line(item)}" for item in event["suggestions"]))
@@ -606,6 +610,8 @@ def append(log: Path, record: dict, summary: Path | None = None) -> dict:
             _adopt_case(event, run)
             if kind == "analysis":
                 event["kernel_durations"] = run.get("kernel_durations", _durations_from_metrics(run["metrics"]))
+                if "peak_analysis" in run:
+                    event["peak_analysis"] = run["peak_analysis"]
                 comparison = dict(run["comparison"])
                 baseline = _find_run(events, run["comparison_run_id"])
                 if comparison["status"] == "compared" and baseline is not None:
@@ -850,6 +856,7 @@ def _summary_durations(path: Path, metrics: Sequence[dict] = ()) -> list[dict]:
         return list(summaries.values())
     units = next((header.index(name) for name in ("unit", "units") if name in header), None)
     dispatch = header.index("dispatch id") if "dispatch id" in header else None
+    xcd = header.index("xcd") if "xcd" in header else None
     for number, row in rows.items():
         if len(row) <= max(kernel, duration) or not row[kernel]:
             continue
@@ -867,6 +874,8 @@ def _summary_durations(path: Path, metrics: Sequence[dict] = ()) -> list[dict]:
             summaries[number] = {"row": number, "kernel": row[kernel], "duration_us": value}
             if dispatch is not None and dispatch < len(row):
                 summaries[number]["dispatch"] = row[dispatch]
+            if xcd is not None and xcd < len(row):
+                summaries[number]["xcd"] = row[xcd]
     return [summaries[number] for number in sorted(summaries)]
 
 
@@ -885,10 +894,11 @@ def _record_durations(root: Path, event: dict) -> None:
     for path in paths:
         metrics = by_path.get(path, [])
         try:
-            durations.extend(_summary_durations(_artifact(root, path), metrics))
+            rows = _summary_durations(_artifact(root, path), metrics)
         except ValueError as error:
-            durations.extend(_durations_from_metrics(metrics))
+            rows = _durations_from_metrics(metrics)
             errors.append(str(error))
+        durations.extend(dict(row, path=path) if len(paths) > 1 else row for row in rows)
     event["kernel_durations"] = durations
     if errors:
         event["summary_error"] = "\n".join(errors)
@@ -959,8 +969,6 @@ def _incomparability(before: dict | None, event: dict, proposal: dict | None) ->
 def ingest(log: Path, root: Path, report: dict) -> dict:
     run, artifacts = _read_return(root)
     normalized = _normalize_report(root, report, artifacts)
-    artifact_digest = hashlib.sha256(canonical_json(artifacts)).hexdigest()
-    report_digest = hashlib.sha256(canonical_json(normalized)).hexdigest()
     event = {
         key: run.get(key)
         for key in (*PROVENANCE_KEYS, "run_id", "environment", "manifest_sha256", "parent_manifest_sha256")
@@ -969,11 +977,29 @@ def ingest(log: Path, root: Path, report: dict) -> dict:
     if "manual" in run:
         event["manual"] = run["manual"]
     event.update(
-        normalized, type="return", artifacts=artifacts, artifact_sha256=artifact_digest,
-        report_sha256=report_digest, missing_csv=[name for name in CSV_FILES if f"output/{name}" not in artifacts],
+        normalized, type="return", artifacts=artifacts,
+        missing_csv=[name for name in CSV_FILES if f"output/{name}" not in artifacts],
         effective_configs=run.get("effective_configs", []),
     )
     _record_durations(root, event)
+    # Older deliveries have no reference file. New timed returns must account for
+    # each dispatch, even if the only defensible result is an explicit evidence gap.
+    if event.get("kernel_durations") and "performance" not in report and (
+        (root / "output/hardware-peaks.json").is_file()
+        or (peak_analysis.reference_root(root) / "hardware-peaks.json").is_file()
+    ):
+        raise ValueError("Add report.performance for each dispatch (use empty work and explain missing evidence if needed)")
+    if "performance" in report:
+        def counters(path):
+            _evidence_file(root, path, artifacts)
+            return list(_csv_rows(_artifact(root, path), delimiter=",").values())
+
+        event["peak_analysis"] = peak_analysis.analyze(
+            root, run, event.get("kernel_durations", []), report["performance"], counters)
+        normalized["peak_analysis"] = event["peak_analysis"]
+    artifact_digest = hashlib.sha256(canonical_json(artifacts)).hexdigest()
+    report_digest = hashlib.sha256(canonical_json(normalized)).hexdigest()
+    event.update(artifact_sha256=artifact_digest, report_sha256=report_digest)
     with _journal_lock(log):
         events, legacy_sections = _read_journal(log)
         _check_identity(events, event)

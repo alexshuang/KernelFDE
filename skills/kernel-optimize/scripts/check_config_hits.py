@@ -22,6 +22,8 @@ import profile_workspace as workspace
 
 
 ENTRY = "decode_attention_fwd"
+DSV4_ENTRY = "fused_gather_attn_decode_dsv4"
+DSV4_KERNEL = "_fused_gather_attn_dsv4_kernel"
 GROUPED_KERNEL = "_fwd_grouped_kernel_stage1"
 REDUCE_KERNEL = "_fwd_kernel_stage2"
 REQUIRED = {"num_warps", "num_stages"}
@@ -77,6 +79,117 @@ _EXTRA_CONFIG_OPTIONS = {"num_ctas"}
 if _is_hip:
     _EXTRA_CONFIG_OPTIONS |= {"waves_per_eu", "matrix_instr_nonkdim", "kpack"}
 _kv_layout_hcu_fa = get_bool_env_var("SGLANG_KV_LAYOUT_HCU_FA", default="true")
+'''
+
+# Only the non-Split-K host route is certified here. These AST patterns check
+# how the fixed module selects and applies its key, independently of the JIT body.
+DSV4_GLOBALS = '''
+DSV4_D_V = 512
+SPLITK_TOPK_THRESHOLD = 8192
+BUFFER_OPS_DISABLE_THRESHOLD = 2 * 1024 * 1024 * 1024
+_CONFIG_DIR = Path(__file__).resolve().parent / "config"
+_FALLBACKS = {
+    "_fused_gather_attn_dsv4_kernel": dict(BLOCK_H=16, BLOCK_N=32, num_warps=4, num_stages=1),
+    "_fused_gather_attn_dsv4_splitk_kernel": dict(BLOCK_H=16, BLOCK_N=16, num_warps=4, num_stages=1),
+    "_combine_splitk_kernel_8_optimized": dict(BLOCK_H=16, BLOCK_D=512, num_warps=4, num_stages=1),
+}
+_EXTRA_OPTIONS = {"num_ctas"}
+if torch.version.hip:
+    _EXTRA_OPTIONS.update({"waves_per_eu", "matrix_instr_nonkdim", "kpack"})
+_CONFIGS = _load_configs()
+'''
+
+DSV4_FUNCTIONS = {
+    "get_gpu_label": NATIVE_FUNCTIONS["get_gpu_label"],
+    "_get_key": NATIVE_FUNCTIONS["_get_key"],
+    "_bucket_total_tokens": '''
+if total_tokens <= 0:
+    return 1
+n = 1
+while n < total_tokens:
+    n <<= 1
+return n
+''',
+    "_load_configs": '''
+configs = {}
+for kernel in _FALLBACKS:
+    for directory in (_CONFIG_DIR, _CONFIG_DIR / kernel):
+        for path in sorted(directory.glob(f"{kernel}-device=*.json")):
+            label = path.stem.split("-device=", 1)[1]
+            if not label or "=" in label:
+                continue
+            exported = json.loads(path.read_text(encoding="utf-8"))
+            table = exported.get("config")
+            if isinstance(table, dict):
+                if (kernel, label) in configs and configs[kernel, label] != table:
+                    raise ValueError(f"Conflicting exports for {kernel} on {label}: {path}")
+                configs[kernel, label] = table
+return configs
+''',
+    "_get_config": '''
+default = _FALLBACKS[kernel_name]
+if not _CONFIGS:
+    return default
+config = _CONFIGS.get((kernel_name, get_gpu_label()), {}).get(key)
+if not isinstance(config, dict) or not default.keys() <= config.keys() <= default.keys() | _EXTRA_OPTIONS:
+    return default
+if any(type(option) is not int or option < 0 for option in config.values()):
+    return default
+if config["num_stages"] < 1 or config.get("num_ctas", 1) < 1:
+    return default
+for name in ("num_warps", "BLOCK_H", "BLOCK_N"):
+    value = config.get(name, 1)
+    if not value or value & (value - 1):
+        return default
+if "BLOCK_N" in config and min(config["BLOCK_H"], config["BLOCK_N"]) < 16:
+    return default
+if "BLOCK_D" in config and config["BLOCK_D"] != DSV4_D_V:
+    return default
+return config
+''',
+}
+
+DSV4_HOST = '''
+total_tokens, h_q, d_qk = q.shape
+topk = indices.shape[1]
+d_v = DSV4_D_V
+device = q.device
+kv_uint8 = kv_cache.view(torch.uint8)
+num_blocks = kv_cache.shape[0]
+stride_kv_block = kv_uint8.stride(0)
+kv_flat = kv_uint8.reshape(num_blocks, -1)
+if q.dtype != torch.bfloat16 or not q.is_contiguous():
+    q = q.to(torch.bfloat16).contiguous()
+if not indices.is_contiguous():
+    indices = indices.contiguous()
+kv_cache_size = stride_kv_block * num_blocks
+disable_buffer_ops = kv_cache_size > BUFFER_OPS_DISABLE_THRESHOLD
+if topk >= SPLITK_TOPK_THRESHOLD:
+    pass
+output = torch.empty(total_tokens, h_q, d_v, dtype=torch.bfloat16, device=device)
+lse = torch.empty(total_tokens, h_q, dtype=torch.float32, device=device)
+topk_length_tensor = topk_length if topk_length is not None else lse[:1, 0]
+attn_sink_tensor = attn_sink if attn_sink is not None else lse[0, :]
+grid = lambda meta: (triton.cdiv(h_q, meta["BLOCK_H"]), total_tokens)
+def run_kernel():
+    _fused_gather_attn_dsv4_kernel[grid](
+        q, kv_flat, indices, topk_length_tensor, attn_sink_tensor, output, lse,
+        sm_scale, total_tokens, _bucket_total_tokens(total_tokens), h_q, topk, num_blocks, block_size, s_q,
+        q.stride(0), q.stride(1), q.stride(2), stride_kv_block, indices.stride(0), indices.stride(1),
+        output.stride(0), output.stride(1), output.stride(2), lse.stride(0), lse.stride(1),
+        HAS_TOPK_LENGTH=topk_length is not None, HAS_ATTN_SINK=attn_sink is not None,
+        **_get_config("_fused_gather_attn_dsv4_kernel", _get_key((
+            _bucket_total_tokens(total_tokens), h_q, topk,
+            q, kv_flat, indices, topk_length_tensor, attn_sink_tensor, output, lse,
+        ))),
+    )
+if disable_buffer_ops:
+    with triton.knobs.amd.scope():
+        triton.knobs.amd.use_buffer_ops = False
+        run_kernel()
+else:
+    run_kernel()
+return output, lse
 '''
 
 VALUE_HEAD_DIM = '''
@@ -439,11 +552,104 @@ def _configs(case: Path, directory: Path, inventory: set[str]) -> dict:
     return documents
 
 
+def _config_hit(snapshots, kernel, label, key, required):
+    if (kernel, label) not in snapshots:
+        raise ValueError(f"Missing native configuration for {kernel} on {label}. Observed key: {key}")
+    path, digest, entries = snapshots[kernel, label]
+    if key not in entries:
+        raise ValueError(f"Native configuration key miss for {kernel} on {label} in {path}. Observed key: {key}")
+    options = entries[key]
+    if (not isinstance(options, dict) or not required <= options.keys() <= required | EXTRA
+            or any(type(option) is not int for option in options.values())):
+        raise ValueError(f"Native _get_config would reject options in {path} for {key}: {options!r}")
+    return {"kernel": kernel, "key": key, "device": label, "path": path, "sha256": digest, "options": options}
+
+
+def _dsv4_key(values: dict) -> str:
+    q, cache, indices = (_tensor_shape(values, name) for name in ("q", "kv_cache", "indices"))
+    block, s_q = values["block_size"], values["s_q"]
+    if (type(block) is not int or type(s_q) is not int or len(q) != 3 or q[-1] != 512
+            or len(indices) != 2 or indices[0] != q[0] or len(cache) != 4 or cache[1:] != [block, 1, 584]
+            or min(*q, *cache, *indices, s_q) <= 0 or q[0] % s_q):
+        raise ValueError("Unsupported DSV4 query, packed KV or index dimensions")
+    tokens, heads, _ = q
+    topk = indices[1]
+    if topk >= 8192:
+        raise ValueError("DSV4 Split-K replay is unsupported by the native configuration check")
+
+    def tensor(name, types, *, packed=False):
+        spec = values[name]
+        shape, stride = spec["shape"], spec["stride"]
+        if (spec["dtype"] not in types or len(stride) != len(shape)
+                or any(type(v) is not int or v < 0 for v in stride)):
+            raise ValueError(f"Unsupported DSV4 {name} dtype or stride")
+        if packed and any(size > 1 and actual != expected
+                          for size, actual, expected in zip(shape, stride, contiguous_stride(shape), strict=True)):
+            raise ValueError(f"DSV4 {name} requires a contiguous packed layout")
+        return f"torch.{spec['dtype']}"
+
+    # The host makes Q and indices contiguous. KV keeps its pre-reshape
+    # byte stride, and length and sink loads use implicit unit strides.
+    floating = {"bfloat16", "float16", "float32"}
+    integer = {"int32", "int64"}
+    tensor("q", floating)
+    tensor("kv_cache", {"float8_e4m3fn", "float8_e4m3fnuz", "uint8"}, packed=True)
+    index_type = tensor("indices", integer)
+    optional = []
+    for name, size, types in (("topk_length", tokens // s_q, integer), ("attn_sink", heads, floating)):
+        if values[name] is None:
+            optional.append("torch.float32")  # Placeholder is an LSE view, not an omitted argument.
+        else:
+            if _tensor_shape(values, name) != [size]:
+                raise ValueError(f"DSV4 {name} must have shape [{size}]")
+            optional.append(tensor(name, types, packed=True))
+    bucket = 1 << (tokens - 1).bit_length()
+    return str((bucket, heads, topk, "torch.bfloat16", "torch.uint8", index_type,
+                *optional, "torch.bfloat16", "torch.float32"))
+
+
+def _dsv4_hit(tree, entry, values, snapshots, directory, label):
+    _require_statements(tree, DSV4_GLOBALS)
+    _function(tree, DSV4_KERNEL)
+    signatures = {
+        DSV4_ENTRY: ("q", "kv_cache", "indices", "block_size", "sm_scale", "topk_length", "attn_sink", "s_q"),
+        "_bucket_total_tokens": ("total_tokens",), "_get_key": ("args",), "_get_config": ("kernel_name", "key"),
+        "_load_configs": (), "get_gpu_label": (),
+    }
+    for name, parameters in signatures.items():
+        function = _function(tree, name)
+        args = function.args
+        if (tuple(arg.arg for arg in args.args) != parameters or args.posonlyargs or args.kwonlyargs
+                or args.vararg or args.kwarg):
+            raise ValueError(f"Unsupported DSV4 native configuration signature for {name}")
+        if name != DSV4_ENTRY:
+            _require_function_body(tree, name, DSV4_FUNCTIONS[name])
+    key = _dsv4_key(values)
+    # For topk < 8192 only the guard matters. Keep the live host path,
+    # including the **_get_config argument and both run_kernel calls, exact.
+    active = []
+    for stmt in _body(entry):
+        if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "topk >= SPLITK_TOPK_THRESHOLD":
+            stmt = ast.If(test=stmt.test, body=[ast.Pass()], orelse=stmt.orelse)
+        active.append(ast.dump(stmt))
+    if entry.decorator_list or active != [ast.dump(stmt) for stmt in ast.parse(DSV4_HOST).body]:
+        raise ValueError("Unsupported DSV4 native configuration contract in the non-Split-K launch")
+    hit = _config_hit(snapshots, DSV4_KERNEL, label, key, REQUIRED | {"BLOCK_H", "BLOCK_N"})
+    if Path(hit["path"]).parent not in (directory, directory / DSV4_KERNEL):
+        raise ValueError(f"DSV4 loader would ignore the native configuration in {hit['path']}")
+    options = hit["options"]
+    powers = (options["num_warps"], options["BLOCK_H"], options["BLOCK_N"])
+    if (min(options.values()) < 0 or options["num_stages"] < 1 or options.get("num_ctas", 1) < 1
+            or any(not n or n & (n - 1) for n in powers) or min(options["BLOCK_H"], options["BLOCK_N"]) < 16):
+        raise ValueError(f"Native _get_config would reject options in {hit['path']} for {key}: {options!r}")
+    return hit
+
+
 def check_config_hits(case, *, module: str, device: dict, environment: list[str]) -> list[dict]:
     """Check captured native options against a sealed case without importing its source or Triton."""
     case = Path(case)
     manifest = workspace.load_verified(case)
-    if (manifest["entry"] != ENTRY or not isinstance(module, str)
+    if (manifest["entry"] not in (ENTRY, DSV4_ENTRY) or not isinstance(module, str)
             or not re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*", module)):
         raise ValueError(f"No build-time native configuration recipe for {module}.{manifest['entry']}")
     arch = device.get("arch") if isinstance(device, dict) else None
@@ -461,19 +667,23 @@ def check_config_hits(case, *, module: str, device: dict, environment: list[str]
         tree = ast.parse(source_path.read_bytes(), filename=str(source_path))
     except SyntaxError as error:
         raise ValueError(f"Cannot read native fixed module {source_path}: {error}") from error
-    _require_statements(tree, NATIVE_GLOBALS)
-    for name, body in NATIVE_FUNCTIONS.items():
-        _require_function_body(tree, name, body)
-    entry = _function(tree, ENTRY)
-    fused_route = _route(tree, entry)
+    entry = _function(tree, manifest["entry"])
     pt_path = workspace._required_file(case, manifest, manifest["pt_path"])
     try:
         recorded_entry, arguments, _ = read_pt(pt_path, metadata_only=True)
     except (BadZipFile, EOFError, KeyError, TypeError, ValueError, pickle.UnpicklingError) as error:
         raise ValueError(f"Cannot derive native configuration keys from recorded PT {manifest['pt_path']}: {error}") from error
-    if recorded_entry != ENTRY:
-        raise ValueError(f"PT entry {recorded_entry!r} does not match the fixed replay entry {ENTRY}")
-    values = _replay_values(_parameter_values(entry, arguments), environment)
+    if recorded_entry != entry.name:
+        raise ValueError(f"PT entry {recorded_entry!r} does not match the fixed replay entry {entry.name}")
+    values = _parameter_values(entry, arguments)
+    config_dir = source.parent / "config"
+    if entry.name == DSV4_ENTRY:
+        return [_dsv4_hit(tree, entry, values, _configs(case, config_dir, runtime), config_dir, label)]
+    _require_statements(tree, NATIVE_GLOBALS)
+    for name, body in NATIVE_FUNCTIONS.items():
+        _require_function_body(tree, name, body)
+    fused_route = _route(tree, entry)
+    values = _replay_values(values, environment)
     grouped = _function(tree, "_decode_grouped_att_m_fwd")
     reduction = _function(tree, "_decode_softmax_reducev_fwd")
     _require_statements(grouped, VALUE_HEAD_DIM + '''
@@ -486,19 +696,10 @@ kv_group_num = q.shape[1] // kv_head_num
 aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(score_mod, aux_tensors)
 ''')
     _require_statements(reduction, VALUE_HEAD_DIM + 'MAX_KV_SPLITS = max_kv_splits\nHAS_SINK = sinks is not None')
-    snapshots = _configs(case, source.parent / "config", runtime)
+    snapshots = _configs(case, config_dir, runtime)
     hits = []
     for kernel, launcher, required in ((GROUPED_KERNEL, grouped, REQUIRED | {"BLOCK_N"}),
                                        (REDUCE_KERNEL, reduction, REQUIRED)):
         key = _launcher_key(launcher, kernel, values, fused_route=fused_route)
-        if (kernel, label) not in snapshots:
-            raise ValueError(f"Missing native configuration for {kernel} on {label}. Observed key: {key}")
-        path, digest, entries = snapshots[kernel, label]
-        if key not in entries:
-            raise ValueError(f"Native configuration key miss for {kernel} on {label} in {path}. Observed key: {key}")
-        options = entries[key]
-        if (not isinstance(options, dict) or not required <= options.keys() <= required | EXTRA
-                or any(type(option) is not int for option in options.values())):
-            raise ValueError(f"Native _get_config would reject options in {path} for {key}: {options!r}")
-        hits.append({"kernel": kernel, "key": key, "device": label, "path": path, "sha256": digest, "options": options})
+        hits.append(_config_hit(snapshots, kernel, label, key, required))
     return hits[:1] if fused_route and _fused_replay(values, label) else hits
